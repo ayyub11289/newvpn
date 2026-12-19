@@ -126,7 +126,7 @@ export const SpatialGlobe: React.FC<SpatialGlobeProps> = ({
       const { w, h, lon, lat } = camRef.current;
       const cx = w * 0.5;
       const cy = h * 0.51;
-      const radius = Math.min(w * 0.42, h * 0.43);
+      const radius = Math.min(w * 0.27, h * 0.39, 92);
       const lam0 = (lon * Math.PI) / 180;
       const phi0 = (lat * Math.PI) / 180;
       return { cx, cy, radius, lam0, phi0, cosPhi0: Math.cos(phi0), sinPhi0: Math.sin(phi0) };
@@ -578,12 +578,12 @@ export const SpatialGlobe: React.FC<SpatialGlobeProps> = ({
   }, []);
 
   return (
-    <div className="glass-surface spotlight-card rounded-2xl overflow-hidden relative min-h-[370px] flex-1 flex flex-col">
-      <div ref={wrapRef} className="relative z-10 flex-1 w-full h-full select-none cursor-grab active:cursor-grabbing">
+    <div className="glass-surface spotlight-card rounded-2xl overflow-hidden relative h-[242px] xl:h-[258px] shrink-0 flex flex-col">
+      <div ref={wrapRef} className="relative z-10 flex-1 min-h-0 w-full select-none cursor-grab active:cursor-grabbing">
         <canvas ref={canvasRef} className="block w-full h-full" />
 
-        <div className="pointer-events-none absolute top-3.5 left-3.5 flex flex-wrap items-center gap-2">
-          <div className="glass-hud rounded-xl px-3 py-1.5 text-xs font-mono flex items-center gap-2">
+        <div className="pointer-events-none absolute top-2.5 left-3 flex flex-wrap items-center gap-2">
+          <div className="glass-hud rounded-xl px-2.5 py-1 text-xs font-mono flex items-center gap-1.5">
             <span className="text-[var(--muted-foreground)]">LOCAL</span>
             <span className="opacity-60">⟶</span>
             <span className="font-semibold text-[var(--foreground)]">
@@ -596,7 +596,7 @@ export const SpatialGlobe: React.FC<SpatialGlobeProps> = ({
           </div>
         </div>
 
-        <div className="absolute top-3.5 right-3.5 flex items-center gap-1 p-1 rounded-xl glass-hud text-xs">
+        <div className="absolute top-2.5 right-3 flex items-center gap-1 p-0.5 rounded-xl glass-hud text-xs">
           {(['globe', 'flat'] as MapProjection[]).map((p) => (
             <button
               key={p}
@@ -613,10 +613,10 @@ export const SpatialGlobe: React.FC<SpatialGlobeProps> = ({
           ))}
         </div>
 
-        <div className="pointer-events-none absolute bottom-3 left-3.5 glass-hud rounded-xl px-3 py-1.5 text-xs text-[var(--muted-foreground)]">
+        <div className="pointer-events-none absolute bottom-2 left-3 glass-hud rounded-lg px-2.5 py-1 text-[11px] text-[var(--muted-foreground)]">
           {projection === 'globe'
-            ? '拖拽旋转 3D 地球 · 点选节点自动飞跃切换'
-            : '全景平面视图 · 点击任意城市节点直接切换隧道'}
+            ? '拖拽旋转地球 · 点击节点飞跃连线'
+            : '平面视图 · 点击城市节点直接切换'}
         </div>
 
         {tooltip && (
@@ -631,7 +631,7 @@ export const SpatialGlobe: React.FC<SpatialGlobeProps> = ({
       </div>
 
       {/* Quick-Select Strip */}
-      <div className="relative z-10 px-3.5 py-2.5 border-t border-[var(--card-border)] glass-well flex items-center gap-2 overflow-x-auto">
+      <div className="relative z-10 px-3 py-1.5 border-t border-[var(--card-border)] glass-well flex items-center gap-2 overflow-x-auto shrink-0">
         <span className="text-xs text-[var(--muted-foreground)] shrink-0 mr-1">我的线路:</span>
         {nodes.length === 0 ? (
           <button

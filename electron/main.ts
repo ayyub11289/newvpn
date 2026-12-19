@@ -23,7 +23,7 @@ import { measureTcpPing, runRealLeakAudit } from './core/leakAuditor';
 import { AppUpdaterController } from './core/updater';
 import { SecureVault } from './core/secureVault';
 import { redactSecrets } from './core/secretRedactor';
-import { AppVaultManager, isRestrictedAiNode, scanInstalledAppCandidates } from './core/appVaultManager';
+import { AppVaultManager, isRestrictedAiNode, resolveDroppedAppFile, scanInstalledAppCandidates } from './core/appVaultManager';
 import { AppVaultRuntimeState, ConnectRequest, TakeoverMode, TelemetrySnapshot, TunnelStatus, UpdateState, VaultState } from './types';
 
 let mainWindow: BrowserWindow | null = null;
@@ -460,13 +460,16 @@ function registerIpc(): void {
     const res = await dialog.showOpenDialog(mainWindow!, {
       title: '选择要放入 VEIL 保险箱保护的客户端程序 (.exe)',
       properties: ['openFile'],
-      filters: [{ name: 'Windows 可执行程序', extensions: ['exe'] }]
+      filters: [{ name: 'Windows 程序或快捷方式', extensions: ['exe', 'lnk'] }]
     });
     if (res.canceled || res.filePaths.length === 0) return null;
-    const exePath = res.filePaths[0];
-    const exeName = path.basename(exePath);
-    const name = path.basename(exePath, path.extname(exePath));
-    return { exePath, exeName, name };
+    const resolved = await resolveDroppedAppFile(res.filePaths[0], (lnk) => shell.readShortcutLink(lnk));
+    if (!resolved.ok || !resolved.exePath || !resolved.exeName) return null;
+    return { exePath: resolved.exePath, exeName: resolved.exeName, name: resolved.name || resolved.exeName };
+  });
+
+  ipcMain.handle('appvault:resolve-dropped', async (_e, droppedPath: string) => {
+    return resolveDroppedAppFile(droppedPath, (lnk) => shell.readShortcutLink(lnk));
   });
 
   ipcMain.handle('appvault:get-runtime', () => {

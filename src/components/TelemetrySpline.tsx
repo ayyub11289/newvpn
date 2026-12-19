@@ -128,7 +128,7 @@ export const TelemetrySpline: React.FC<TelemetrySplineProps> = ({
   }, [downHistory, upHistory, hoverIdx, lightMode]);
 
   return (
-    <div className="glass-surface spotlight-card rounded-2xl p-4 flex flex-col gap-3">
+    <div className="glass-surface spotlight-card rounded-2xl p-3.5 flex flex-col gap-2.5">
       <div className="relative z-10 flex flex-wrap items-center justify-between gap-3">
         <div className="flex items-center gap-5">
           <div>
@@ -193,7 +193,7 @@ export const TelemetrySpline: React.FC<TelemetrySplineProps> = ({
           setHoverIdx(Math.round(ratio * (downHistory.length - 1)));
         }}
         onPointerLeave={() => setHoverIdx(null)}
-        className="relative z-10 h-28 w-full rounded-xl glass-well overflow-hidden cursor-crosshair"
+        className="relative z-10 h-22 w-full rounded-xl glass-well overflow-hidden cursor-crosshair"
       >
         <canvas ref={canvasRef} className="block w-full h-full" />
         {hoverIdx !== null && (

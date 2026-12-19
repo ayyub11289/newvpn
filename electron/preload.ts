@@ -1,4 +1,4 @@
-import { contextBridge, ipcRenderer } from 'electron';
+import { contextBridge, ipcRenderer, webUtils } from 'electron';
 import {
   AppVaultRuntimeState,
   ConnectRequest,
@@ -7,6 +7,7 @@ import {
   LaunchAppResult,
   LeakAuditItem,
   ProtectedAppCandidate,
+  ResolvedDroppedApp,
   TakeoverMode,
   TelemetrySnapshot,
   UpdateState,
@@ -43,6 +44,15 @@ const veilAPI = {
     ipcRenderer.invoke('appvault:scan-candidates'),
   pickProtectedAppExe: (): Promise<{ exePath: string; exeName: string; name: string } | null> =>
     ipcRenderer.invoke('appvault:pick-exe'),
+  getDroppedFilePath: (file: File): string => {
+    try {
+      return webUtils.getPathForFile(file);
+    } catch {
+      return (file as unknown as { path?: string }).path || '';
+    }
+  },
+  resolveDroppedApp: (droppedPath: string): Promise<ResolvedDroppedApp> =>
+    ipcRenderer.invoke('appvault:resolve-dropped', droppedPath),
   getAppVaultRuntime: (): Promise<AppVaultRuntimeState> =>
     ipcRenderer.invoke('appvault:get-runtime'),
   launchProtectedApp: (appId: string): Promise<LaunchAppResult> =>

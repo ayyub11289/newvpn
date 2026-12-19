@@ -39,6 +39,15 @@ export interface AppVaultRuntimeState {
   lastInterceptedAt?: string;
 }
 
+export interface ResolvedDroppedApp {
+  ok: boolean;
+  exePath?: string;
+  exeName?: string;
+  name?: string;
+  args?: string;
+  message?: string;
+}
+
 export interface LaunchAppResult {
   ok: boolean;
   needsConnect?: boolean;

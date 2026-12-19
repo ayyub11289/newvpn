@@ -17,8 +17,10 @@ interface AppVaultViewProps {
   activeIp: string;
   runtime: AppVaultRuntimeState;
   launchingAppId: string | null;
+  isAdmin: boolean;
   onChangeTakeover: (mode: TakeoverMode) => void;
   onAddApp: (app: Omit<ProtectedAppItem, 'id'>) => void;
+  onDroppedFiles: (files: File[]) => Promise<void>;
   onUpdateApp: (id: string, patch: Partial<ProtectedAppItem>) => void;
   onRemoveApp: (id: string) => void;
   onLaunchApp: (id: string) => void;
@@ -41,8 +43,10 @@ export const AppVaultView: React.FC<AppVaultViewProps> = ({
   activeIp,
   runtime,
   launchingAppId,
+  isAdmin,
   onChangeTakeover,
   onAddApp,
+  onDroppedFiles,
   onUpdateApp,
   onRemoveApp,
   onLaunchApp,
@@ -51,6 +55,8 @@ export const AppVaultView: React.FC<AppVaultViewProps> = ({
 }) => {
   const [candidates, setCandidates] = useState<ProtectedAppCandidate[]>([]);
   const [customUrl, setCustomUrl] = useState('https://claude.ai');
+  const [isDraggingOver, setIsDraggingOver] = useState(false);
+  const [resolvingDrop, setResolvingDrop] = useState(false);
 
   useEffect(() => {
     if (!window.veilAPI) return;
@@ -59,7 +65,7 @@ export const AppVaultView: React.FC<AppVaultViewProps> = ({
 
   const safeNodes = nodes.filter((n) => !isNodeRestricted(n));
 
-  const handlePickExe = async () => {
+  const handleFallbackBrowse = async () => {
     if (!window.veilAPI) return;
     const picked = await window.veilAPI.pickProtectedAppExe();
     if (!picked) return;
@@ -96,13 +102,40 @@ export const AppVaultView: React.FC<AppVaultViewProps> = ({
     });
   };
 
+  const handleDropEvent = async (e: React.DragEvent) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setIsDraggingOver(false);
+    const files = Array.from(e.dataTransfer?.files ?? []);
+    if (files.length === 0) return;
+    setResolvingDrop(true);
+    try {
+      await onDroppedFiles(files);
+    } finally {
+      setResolvingDrop(false);
+    }
+  };
+
   return (
-    <main className="flex flex-col gap-3.5">
+    <main
+      onDragOver={(e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        if (!isDraggingOver) setIsDraggingOver(true);
+      }}
+      onDragLeave={(e) => {
+        if (e.currentTarget === e.target) {
+          setIsDraggingOver(false);
+        }
+      }}
+      onDrop={(e) => void handleDropEvent(e)}
+      className="flex flex-col gap-3"
+    >
       {/* Dual-VPN Coexistence & Isolation Banner */}
-      <section className="glass-surface spotlight-card rounded-2xl p-4 flex flex-wrap items-center justify-between gap-3">
+      <section className="glass-surface spotlight-card rounded-2xl p-3.5 flex flex-wrap items-center justify-between gap-3">
         <div className="relative z-10 flex items-start gap-3">
           <div
-            className="w-10 h-10 rounded-xl flex items-center justify-center shrink-0 font-mono text-sm font-bold"
+            className="w-9 h-9 rounded-xl flex items-center justify-center shrink-0 font-mono text-sm font-bold"
             style={{
               background: takeoverMode === 'isolated' ? 'var(--success)' : 'var(--primary)',
               color: '#081018'
@@ -111,7 +144,7 @@ export const AppVaultView: React.FC<AppVaultViewProps> = ({
             🛡️
           </div>
           <div>
-            <div className="text-[14px] font-semibold flex flex-wrap items-center gap-2">
+            <div className="text-[13.5px] font-semibold flex flex-wrap items-center gap-2">
               <span>受保护应用保险箱 · 不开 VPN 禁止打开客户端</span>
               <span className="px-2 py-0.5 rounded-md text-[11px] font-mono glass-well text-[var(--muted-foreground)]">
                 {takeoverMode === 'isolated'
@@ -121,10 +154,10 @@ export const AppVaultView: React.FC<AppVaultViewProps> = ({
                   : `系统代理模式 (127.0.0.1:${mixedPort})`}
               </span>
             </div>
-            <p className="text-xs text-[var(--muted-foreground)] mt-1 leading-relaxed">
+            <p className="text-xs text-[var(--muted-foreground)] mt-0.5 leading-relaxed">
               {takeoverMode === 'isolated'
-                ? '当前已开启「仅应用仓隔离模式」：VEIL 不修改 Windows 系统代理、也不抢网卡，与你本机正在运行的其他日常 VPN 100% 零冲突；只有从下方保险箱启动的客户端会独占走 VEIL 的固定安全节点。'
-                : '如果你电脑上同时开着另一个日常 VPN（如香港节点），建议切换至「仅应用仓 (双VPN共存)」模式，避免两个 VPN 互抢系统代理导致 Claude 出口 IP 跳变封号。'}
+                ? '已开启「仅应用仓隔离模式」：不修改 Windows 系统代理、不抢网卡，与本机其他日常 VPN 零冲突；仅保险箱客户端独占走 VEIL 安全节点。'
+                : '若电脑同时开着另一个日常 VPN（如香港节点），建议切换至「仅应用仓 (双VPN共存)」模式，防止系统代理被互抢导致 Claude 封号。'}
             </p>
           </div>
         </div>
@@ -134,7 +167,7 @@ export const AppVaultView: React.FC<AppVaultViewProps> = ({
             <button
               type="button"
               onClick={() => onChangeTakeover('isolated')}
-              className="px-3.5 py-2 rounded-xl bg-[var(--primary)] text-[var(--primary-foreground)] text-xs font-semibold hover:opacity-90 transition cursor-pointer"
+              className="px-3.5 py-1.5 rounded-xl bg-[var(--primary)] text-[var(--primary-foreground)] text-xs font-semibold hover:opacity-90 transition cursor-pointer"
             >
               切换为「仅应用仓 (双VPN共存)」
             </button>
@@ -148,7 +181,7 @@ export const AppVaultView: React.FC<AppVaultViewProps> = ({
 
       {/* Live Guard Interception Alert */}
       {runtime.lastInterceptedMsg && (
-        <div className="glass-surface rounded-2xl px-4 py-3 border-[var(--warning)] flex flex-wrap items-center justify-between gap-2 text-xs">
+        <div className="glass-surface rounded-2xl px-4 py-2.5 border-[var(--warning)] flex flex-wrap items-center justify-between gap-2 text-xs">
           <div className="flex items-center gap-2.5">
             <span className="w-2.5 h-2.5 rounded-full shrink-0" style={{ background: 'var(--warning)' }} />
             <div>
@@ -161,27 +194,67 @@ export const AppVaultView: React.FC<AppVaultViewProps> = ({
         </div>
       )}
 
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-3.5 items-start">
-        {/* Left: Add Client / Anti-Ban Browser Sandbox */}
-        <section className="lg:col-span-5 glass-surface spotlight-card rounded-2xl p-5 flex flex-col gap-4">
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-3 items-start">
+        {/* Left: Drag & Drop Zone + Smart Anti-Ban Presets */}
+        <section className="lg:col-span-5 glass-surface spotlight-card rounded-2xl p-4 flex flex-col gap-3.5">
           <div className="relative z-10">
-            <h2 className="text-[15px] font-semibold tracking-tight">放入保险箱 · 添加受保护客户端</h2>
+            <h2 className="text-[14.5px] font-semibold tracking-tight">拖拽添加客户端至保险箱</h2>
             <p className="text-xs text-[var(--muted-foreground)] mt-0.5">
-              支持添加本地 `.exe` 客户端，或创建与旧封号痕迹完全隔离的纯净浏览器沙盒
+              直接把桌面上的软件图标（快捷方式 `.lnk`）或 `.exe` 拖进来即可锁定保护
             </p>
           </div>
 
-          <button
-            type="button"
-            onClick={() => void handlePickExe()}
-            className="relative z-10 w-full py-2.5 px-4 rounded-xl bg-[var(--primary)] text-[var(--primary-foreground)] text-xs font-semibold hover:opacity-90 transition cursor-pointer flex items-center justify-center gap-2"
+          {/* Drag-and-Drop Target Zone */}
+          <div
+            onDragOver={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              if (!isDraggingOver) setIsDraggingOver(true);
+            }}
+            onDragLeave={(e) => {
+              e.stopPropagation();
+              setIsDraggingOver(false);
+            }}
+            onDrop={(e) => void handleDropEvent(e)}
+            className="relative z-10 rounded-2xl p-5 border-2 border-dashed transition-all flex flex-col items-center justify-center text-center gap-2 select-none"
+            style={{
+              borderColor: isDraggingOver ? 'var(--primary)' : 'var(--border)',
+              background: isDraggingOver
+                ? 'color-mix(in srgb, var(--primary) 14%, transparent)'
+                : 'color-mix(in srgb, var(--card) 55%, transparent)',
+              transform: isDraggingOver ? 'scale(1.01)' : 'scale(1)'
+            }}
           >
-            <span>📁 浏览电脑选择客户端程序 (.exe)</span>
-          </button>
+            <div
+              className="w-11 h-11 rounded-2xl glass-surface flex items-center justify-center text-xl shadow-sm"
+              style={{ color: isDraggingOver ? 'var(--primary)' : 'var(--foreground)' }}
+            >
+              {resolvingDrop ? '⏳' : isDraggingOver ? '📥' : '🧲'}
+            </div>
+            <div className="text-[13px] font-semibold">
+              {resolvingDrop
+                ? '正在解析客户端路径并锁入保险箱...'
+                : isDraggingOver
+                ? '松开鼠标，立即将该客户端锁入 VEIL 保险箱'
+                : '把桌面客户端图标直接拖到这里'}
+            </div>
+            <p className="text-[11.5px] text-[var(--muted-foreground)] leading-relaxed max-w-xs">
+              支持直接拖入 <strong>桌面快捷方式 (.lnk)</strong> 或 <strong>程序本体 (.exe)</strong>，自动解析真实启动进程并启用防裸连守卫
+            </p>
+            {isAdmin && (
+              <button
+                type="button"
+                onClick={() => void handleFallbackBrowse()}
+                className="mt-0.5 text-[11px] text-[var(--link)] hover:underline cursor-pointer"
+              >
+                当前为管理员模式：若系统限制从桌面拖入，点此快速添加
+              </button>
+            )}
+          </div>
 
-          <div className="relative z-10 flex flex-col gap-1.5">
+          <div className="relative z-10 flex flex-col gap-1">
             <label className="text-[11.5px] text-[var(--muted-foreground)]">
-              浏览器沙盒默认打开网址（针对下方独立防封浏览器）：
+              浏览器独立防封沙盒默认网址：
             </label>
             <input
               type="url"
@@ -192,23 +265,22 @@ export const AppVaultView: React.FC<AppVaultViewProps> = ({
             />
           </div>
 
-          <div className="relative z-10 flex flex-col gap-2.5">
-            <div className="text-xs font-semibold text-[var(--muted-foreground)]">本机智能识别与防封预设：</div>
+          <div className="relative z-10 flex flex-col gap-2">
+            <div className="text-xs font-semibold text-[var(--muted-foreground)]">本机免拖拽一键添加预设：</div>
             {candidates.map((c) => {
               const alreadyAdded = apps.some((a) => a.exePath.toLowerCase() === c.exePath.toLowerCase() && a.kind === c.kind);
               return (
-                <div key={`${c.kind}-${c.exePath}`} className="p-3 rounded-xl glass-well flex items-start justify-between gap-2.5">
+                <div key={`${c.kind}-${c.exePath}`} className="p-2.5 rounded-xl glass-well flex items-start justify-between gap-2.5">
                   <div className="min-w-0">
                     <div className="text-xs font-semibold truncate">{c.name}</div>
-                    <div className="text-[11px] font-mono text-[var(--muted-foreground)] truncate mt-0.5">{c.exeName}</div>
-                    <p className="text-[11.5px] text-[var(--muted-foreground)] mt-1 leading-relaxed">{c.desc}</p>
+                    <p className="text-[11px] text-[var(--muted-foreground)] mt-0.5 leading-relaxed">{c.desc}</p>
                   </div>
                   <button
                     type="button"
                     onClick={() => handleAddCandidate(c)}
-                    className="px-2.5 py-1.5 rounded-lg glass-surface text-xs font-semibold text-[var(--foreground)] hover:opacity-90 shrink-0 cursor-pointer"
+                    className="px-2.5 py-1 rounded-lg glass-surface text-xs font-semibold text-[var(--foreground)] hover:opacity-90 shrink-0 cursor-pointer"
                   >
-                    {alreadyAdded ? '+ 再加一个' : '+ 放入保险箱'}
+                    {alreadyAdded ? '+ 再加' : '+ 添加'}
                   </button>
                 </div>
               );
@@ -217,14 +289,14 @@ export const AppVaultView: React.FC<AppVaultViewProps> = ({
         </section>
 
         {/* Right: Managed Protected Apps Vault */}
-        <section className="lg:col-span-7 glass-surface spotlight-card rounded-2xl p-5 flex flex-col gap-4">
+        <section className="lg:col-span-7 glass-surface spotlight-card rounded-2xl p-4 flex flex-col gap-3.5">
           <div className="relative z-10 flex flex-wrap items-center justify-between gap-2">
             <div>
-              <h2 className="text-[15px] font-semibold tracking-tight">已锁定在 VPN 内的客户端 ({apps.length})</h2>
+              <h2 className="text-[14.5px] font-semibold tracking-tight">已锁定在 VPN 内的客户端 ({apps.length})</h2>
               <p className="text-xs text-[var(--muted-foreground)] mt-0.5">
                 {status === 'connected'
-                  ? `当前隧道已就绪（出口 ${activeIp} · 端口 :${mixedPort}），点击下方「安全启动」即可运行`
-                  : '当前未连接隧道：直接点击「安全连接并启动」，VEIL 会先自动拨号验证后再打开客户端'}
+                  ? `隧道已就绪（出口 ${activeIp} · 端口 :${mixedPort}），点击下方按钮即可经专属通道启动`
+                  : '当前未连接隧道：直接点「自动连 VPN 并安全启动」，VEIL 会先拨号验通后再打开客户端'}
               </p>
             </div>
             {nodes.length === 0 && (
@@ -241,20 +313,20 @@ export const AppVaultView: React.FC<AppVaultViewProps> = ({
           {apps.length === 0 ? (
             <div className="relative z-10 py-14 flex flex-col items-center justify-center text-center gap-2.5 glass-well rounded-2xl p-6">
               <div className="text-2xl">🔐</div>
-              <div className="text-sm font-semibold">保险箱还是空的</div>
+              <div className="text-sm font-semibold">直接把桌面上的软件图标拖进来即可</div>
               <p className="text-xs text-[var(--muted-foreground)] max-w-md leading-relaxed">
-                从左侧点击「+ 放入保险箱」添加 <strong>Claude 桌面客户端</strong>、<strong>Edge/Chrome 独立防封沙盒</strong>（彻底隔离旧被封账号的残留 Cookie 且禁止 WebRTC 漏 IP）或 <strong>Claude Code 加密终端</strong>。
+                把 <strong>Claude</strong> 等客户端图标从桌面拖入本窗口，或从左侧一键添加 <strong>Edge/Chrome 独立防封沙盒</strong>（彻底隔离旧封号 Cookie 且禁止 WebRTC 漏 IP）。
               </p>
             </div>
           ) : (
-            <div className="relative z-10 flex flex-col gap-3">
+            <div className="relative z-10 flex flex-col gap-2.5">
               {apps.map((app) => {
                 const isRunning = runtime.runningAppIds.includes(app.id);
                 const isLaunching = launchingAppId === app.id;
                 const isShared = app.kind === 'isolated-browser' || app.kind === 'ai-terminal';
 
                 return (
-                  <div key={app.id} className="p-4 rounded-2xl glass-well flex flex-col gap-3">
+                  <div key={app.id} className="p-3.5 rounded-2xl glass-well flex flex-col gap-2.5">
                     <div className="flex flex-wrap items-start justify-between gap-2">
                       <div className="min-w-0">
                         <div className="flex flex-wrap items-center gap-2">
@@ -272,7 +344,7 @@ export const AppVaultView: React.FC<AppVaultViewProps> = ({
                               : '待启动'}
                           </span>
                         </div>
-                        <div className="text-[11px] font-mono text-[var(--muted-foreground)] truncate mt-1">
+                        <div className="text-[11px] font-mono text-[var(--muted-foreground)] truncate mt-0.5">
                           {app.exePath} {app.targetUrl ? `→ ${app.targetUrl}` : ''}
                         </div>
                       </div>
@@ -281,7 +353,7 @@ export const AppVaultView: React.FC<AppVaultViewProps> = ({
                         type="button"
                         onClick={() => onRemoveApp(app.id)}
                         title="移出保险箱"
-                        className="px-2 py-1 rounded-lg text-xs text-[var(--muted-foreground)] hover:text-[var(--error)] cursor-pointer"
+                        className="px-2 py-0.5 rounded-lg text-xs text-[var(--muted-foreground)] hover:text-[var(--error)] cursor-pointer"
                       >
                         移除 ✕
                       </button>
@@ -361,7 +433,7 @@ export const AppVaultView: React.FC<AppVaultViewProps> = ({
                     </div>
 
                     {/* Launch / Emergency Stop Controls */}
-                    <div className="flex items-center gap-2 pt-1">
+                    <div className="flex items-center gap-2 pt-0.5">
                       <button
                         type="button"
                         disabled={isLaunching}

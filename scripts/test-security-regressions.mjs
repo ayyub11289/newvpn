@@ -1157,3 +1157,42 @@ test('6b. AppVaultManager blocks launch when VPN off or on HK node, intercepts d
 
   fs.rmSync(dataDir, { recursive: true, force: true });
 });
+
+test('6c. resolveDroppedAppFile resolves .exe directly and resolves Squirrel Update.exe .lnk desktop shortcuts to real app-* binary', async () => {
+  const { resolveDroppedAppFile } = require('../dist-electron/core/appVaultManager.js');
+  const tmpDir = makeTempDir('veil-drop-');
+
+  // Create simulated Squirrel install layout: Update.exe + app-1.2.9\claude.exe + Desktop\Claude.lnk
+  const squirrelRoot = path.join(tmpDir, 'AnthropicClaude');
+  const appVerDir = path.join(squirrelRoot, 'app-1.2.9');
+  fs.mkdirSync(appVerDir, { recursive: true });
+  const updateExe = path.join(squirrelRoot, 'Update.exe');
+  const realClaudeExe = path.join(appVerDir, 'claude.exe');
+  fs.writeFileSync(updateExe, 'stub');
+  fs.writeFileSync(realClaudeExe, 'real-binary');
+
+  const lnkFile = path.join(tmpDir, 'Claude - 快捷方式.lnk');
+  fs.writeFileSync(lnkFile, 'fake-lnk');
+
+  const resolvedLnk = await resolveDroppedAppFile(lnkFile, () => ({
+    target: updateExe,
+    args: '--processStart "claude.exe"'
+  }));
+  assert.equal(resolvedLnk.ok, true);
+  assert.equal(resolvedLnk.name, 'Claude');
+  assert.equal(resolvedLnk.exeName, 'claude.exe');
+  assert.equal(resolvedLnk.exePath, realClaudeExe);
+
+  // Direct .exe drop
+  const resolvedExe = await resolveDroppedAppFile(realClaudeExe);
+  assert.equal(resolvedExe.ok, true);
+  assert.equal(resolvedExe.exeName, 'claude.exe');
+
+  // Unsupported file extension rejected cleanly
+  const txtFile = path.join(tmpDir, 'notes.txt');
+  fs.writeFileSync(txtFile, 'hello');
+  const rejected = await resolveDroppedAppFile(txtFile);
+  assert.equal(rejected.ok, false);
+
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});

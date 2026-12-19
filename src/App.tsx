@@ -105,7 +105,7 @@ export const App: React.FC = () => {
 
   const [updateState, setUpdateState] = useState<UpdateState>({
     status: 'idle',
-    currentVersion: '1.4.0',
+    currentVersion: '1.4.1',
     latestVersion: null,
     releaseUrl: 'https://github.com/ayyub11289/newvpn/releases',
     progress: 0,
@@ -706,6 +706,81 @@ export const App: React.FC = () => {
     [security, autopilot, splitApps, status, activeNode, connectWithNode, showToast]
   );
 
+  const handleDroppedAppFiles = useCallback(
+    async (files: File[]) => {
+      if (!window.veilAPI || files.length === 0) return;
+      const restrictRe = /香港|hong\s*kong|\bhk\b|澳门|macau|macao|中国大陆|俄罗斯|russia/i;
+      const safeNodeId =
+        nodes.find((n) => !['HK', 'MO', 'CN', 'RU', 'BY', 'IR', 'KP'].includes(n.code.toUpperCase()) && !restrictRe.test(`${n.country} ${n.city}`))?.id ??
+        null;
+
+      const added: ProtectedAppItem[] = [];
+      let lastErrMsg = '';
+
+      for (const file of files) {
+        const droppedPath = window.veilAPI.getDroppedFilePath(file);
+        const resolved = await window.veilAPI.resolveDroppedApp(droppedPath);
+        if (!resolved.ok || !resolved.exePath || !resolved.exeName) {
+          lastErrMsg = resolved.message || '无法识别拖入的文件';
+          continue;
+        }
+        const isBrowser = /^(chrome|msedge|brave|firefox|arc)\.exe$/i.test(resolved.exeName);
+        const isShell = /^(powershell|pwsh|cmd|wt)\.exe$/i.test(resolved.exeName);
+        added.push({
+          id: `papp_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+          name: resolved.name || resolved.exeName,
+          exePath: resolved.exePath,
+          exeName: resolved.exeName,
+          args: resolved.args,
+          kind: isBrowser ? 'isolated-browser' : isShell ? 'ai-terminal' : 'electron-client',
+          targetUrl: isBrowser ? 'https://claude.ai' : undefined,
+          pinnedNodeId: safeNodeId,
+          blockRestrictedRegions: true,
+          guardWhenLocked: !isBrowser && !isShell,
+          killOnDisconnect: true
+        });
+      }
+
+      if (added.length > 0) {
+        soundEngine.playConnected();
+        const next = [...added, ...protectedApps];
+        setProtectedApps(next);
+        await window.veilAPI.updateVault({ protectedApps: next });
+        setTab('vault');
+        showToast(
+          added.length === 1
+            ? `已通过拖拽将「${added[0].name}」(${added[0].exeName}) 锁入 VEIL 保险箱 ✓`
+            : `已通过拖拽将 ${added.length} 个客户端锁入 VEIL 保险箱 ✓`
+        );
+      } else if (lastErrMsg) {
+        soundEngine.playTick(720);
+        showToast(lastErrMsg);
+      }
+    },
+    [nodes, protectedApps, showToast]
+  );
+
+  // Global window drag-and-drop: dropping a desktop shortcut (.lnk) or .exe anywhere on VEIL locks it into App Vault
+  useEffect(() => {
+    const onWindowDragOver = (e: DragEvent) => {
+      if (e.dataTransfer?.types?.includes('Files')) {
+        e.preventDefault();
+      }
+    };
+    const onWindowDrop = (e: DragEvent) => {
+      if (e.dataTransfer?.files && e.dataTransfer.files.length > 0) {
+        e.preventDefault();
+        void handleDroppedAppFiles(Array.from(e.dataTransfer.files));
+      }
+    };
+    window.addEventListener('dragover', onWindowDragOver);
+    window.addEventListener('drop', onWindowDrop);
+    return () => {
+      window.removeEventListener('dragover', onWindowDragOver);
+      window.removeEventListener('drop', onWindowDrop);
+    };
+  }, [handleDroppedAppFiles]);
+
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
@@ -950,7 +1025,7 @@ export const App: React.FC = () => {
           )}
 
           {tab === 'overview' && (
-            <main className="grid grid-cols-1 lg:grid-cols-12 gap-3.5 items-stretch">
+            <main className="grid grid-cols-1 lg:grid-cols-12 gap-3 items-start">
               <PowerDial
                 status={status}
                 handshakeStep={handshakeStep}
@@ -1016,7 +1091,7 @@ export const App: React.FC = () => {
                 }}
               />
 
-              <section className="lg:col-span-8 flex flex-col gap-3.5">
+              <section className="lg:col-span-8 flex flex-col gap-3">
                 <SpatialGlobe
                   nodes={nodes}
                   activeNode={activeNode}
@@ -1105,6 +1180,7 @@ export const App: React.FC = () => {
               activeIp={activeIp}
               runtime={vaultRuntime}
               launchingAppId={launchingAppId}
+              isAdmin={capabilities.isAdmin}
               onChangeTakeover={(m) => {
                 soundEngine.playTick(920);
                 setTakeoverMode(m);
@@ -1131,6 +1207,7 @@ export const App: React.FC = () => {
                 void window.veilAPI?.updateVault({ protectedApps: next });
                 showToast(`已将「${newApp.name}」锁入 VEIL 应用保险箱`);
               }}
+              onDroppedFiles={handleDroppedAppFiles}
               onUpdateApp={(id, patch) => {
                 soundEngine.playTick(900);
                 const next = protectedApps.map((a) => (a.id === id ? { ...a, ...patch } : a));

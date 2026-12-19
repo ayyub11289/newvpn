@@ -37,6 +37,15 @@ export interface AppVaultRuntimeState {
   lastInterceptedAt?: string;
 }
 
+export interface ResolvedDroppedApp {
+  ok: boolean;
+  exePath?: string;
+  exeName?: string;
+  name?: string;
+  args?: string;
+  message?: string;
+}
+
 export interface LaunchAppResult {
   ok: boolean;
   needsConnect?: boolean;
@@ -204,6 +213,8 @@ export interface VeilBridgeAPI {
   windowControl: (action: 'minimize' | 'maximize' | 'hide-to-tray' | 'show-main') => Promise<void>;
   scanProtectedAppCandidates: () => Promise<ProtectedAppCandidate[]>;
   pickProtectedAppExe: () => Promise<{ exePath: string; exeName: string; name: string } | null>;
+  getDroppedFilePath: (file: File) => string;
+  resolveDroppedApp: (droppedPath: string) => Promise<ResolvedDroppedApp>;
   getAppVaultRuntime: () => Promise<AppVaultRuntimeState>;
   launchProtectedApp: (appId: string) => Promise<LaunchAppResult>;
   stopProtectedApp: (appId: string) => Promise<void>;

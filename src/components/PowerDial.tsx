@@ -93,11 +93,11 @@ export const PowerDial: React.FC<PowerDialProps> = ({
   const protoLabel = activeNode ? activeNode.protocolType.toUpperCase() : 'SING-BOX';
 
   return (
-    <section className="lg:col-span-4 flex flex-col gap-3.5">
+    <section className="lg:col-span-4 flex flex-col gap-2.5">
       {/* Machined Connection Core Card */}
-      <div className="glass-surface spotlight-card rounded-2xl p-5 flex flex-col items-center text-center overflow-hidden">
-        <div className="relative z-10 w-full flex items-center justify-between text-xs mb-2">
-          <span className="font-mono px-2.5 py-0.5 rounded-lg glass-well text-[var(--muted-foreground)]">
+      <div className="glass-surface spotlight-card rounded-2xl p-4 flex flex-col items-center text-center overflow-hidden">
+        <div className="relative z-10 w-full flex items-center justify-between text-xs mb-1">
+          <span className="font-mono px-2 py-0.5 rounded-lg glass-well text-[var(--muted-foreground)]">
             {protoLabel} · {ROUTING_META[routingMode].badge}
           </span>
           <span className="font-mono tabular-nums text-[var(--muted-foreground)]">
@@ -105,17 +105,17 @@ export const PowerDial: React.FC<PowerDialProps> = ({
           </span>
         </div>
 
-        {/* 60-Tick Optical Dial + Convex Power Dome */}
-        <div className="relative z-10 my-2 flex items-center justify-center w-44 h-44">
+        {/* 60-Tick Optical Dial + Convex Power Dome (Compact One-Screen Proportion) */}
+        <div className="relative z-10 my-1 flex items-center justify-center w-36 h-36">
           {status === 'connected' && (
             <div
-              className="absolute inset-3 rounded-full halo-breathing pointer-events-none"
-              style={{ background: 'var(--success)', filter: 'blur(16px)' }}
+              className="absolute inset-2.5 rounded-full halo-breathing pointer-events-none"
+              style={{ background: 'var(--success)', filter: 'blur(14px)' }}
             />
           )}
-          <div className="power-bezel absolute inset-3 rounded-full pointer-events-none" />
+          <div className="power-bezel absolute inset-2.5 rounded-full pointer-events-none" />
 
-          <svg className="absolute inset-0 w-44 h-44 pointer-events-none" viewBox="0 0 176 176" fill="none">
+          <svg className="absolute inset-0 w-36 h-36 pointer-events-none" viewBox="0 0 176 176" fill="none">
             {Array.from({ length: totalTicks }).map((_, i) => {
               const rad = (((i / totalTicks) * 360 - 90) * Math.PI) / 180;
               const isMajor = i % 5 === 0;
@@ -139,7 +139,7 @@ export const PowerDial: React.FC<PowerDialProps> = ({
           </svg>
 
           <svg
-            className={`absolute inset-2 w-40 h-40 pointer-events-none transition-opacity ${
+            className={`absolute inset-1.5 w-33 h-33 pointer-events-none transition-opacity ${
               status === 'connecting' ? 'orbit-spin opacity-100' : 'opacity-0'
             }`}
             viewBox="0 0 160 160"
@@ -152,10 +152,10 @@ export const PowerDial: React.FC<PowerDialProps> = ({
             type="button"
             onClick={activeNode ? onToggleConnect : onOpenImport}
             aria-label="切换 VPN 连接"
-            className="power-dome relative z-10 w-28 h-28 rounded-full flex flex-col items-center justify-center gap-1.5 hover:scale-[1.03] active:scale-[0.97] transition-all cursor-pointer"
+            className="power-dome relative z-10 w-23 h-23 rounded-full flex flex-col items-center justify-center gap-1 hover:scale-[1.03] active:scale-[0.97] transition-all cursor-pointer"
           >
             <svg
-              className="w-8 h-8 transition-colors"
+              className="w-7 h-7 transition-colors"
               style={{
                 color:
                   status === 'connected'
@@ -180,8 +180,8 @@ export const PowerDial: React.FC<PowerDialProps> = ({
           </button>
         </div>
 
-        <div className="relative z-10 mt-1 space-y-1.5 w-full">
-          <h2 className="text-[18px] leading-snug font-semibold tracking-tight">
+        <div className="relative z-10 mt-0.5 space-y-1 w-full">
+          <h2 className="text-[16.5px] leading-snug font-semibold tracking-tight">
             {!activeNode
               ? '尚未导入节点'
               : status === 'connected'
@@ -240,7 +240,7 @@ export const PowerDial: React.FC<PowerDialProps> = ({
 
         {/* Ephemeral Key Strip */}
         {showSessionHash && (
-          <div className="relative z-10 w-full mt-3.5 px-3 py-2 rounded-xl glass-well flex items-center justify-between text-xs font-mono">
+          <div className="relative z-10 w-full mt-2.5 px-3 py-1.5 rounded-xl glass-well flex items-center justify-between text-xs font-mono">
             <span className="text-[var(--muted-foreground)]">
               会话指纹 <span className="text-[var(--foreground)] font-medium">{keyHash}</span>
             </span>
@@ -251,7 +251,7 @@ export const PowerDial: React.FC<PowerDialProps> = ({
         )}
 
         {/* Active Node Summary */}
-        <div className="relative z-10 w-full mt-3.5 pt-3.5 border-t border-[var(--card-border)] flex flex-col gap-2 text-left">
+        <div className="relative z-10 w-full mt-2.5 pt-2.5 border-t border-[var(--card-border)] flex flex-col gap-1.5 text-left">
           <div className="flex items-center justify-between">
             <span className="text-[11.5px] font-medium tracking-wide text-[var(--muted-foreground)]">当前出口节点</span>
             <button
@@ -263,7 +263,7 @@ export const PowerDial: React.FC<PowerDialProps> = ({
             </button>
           </div>
           {activeNode ? (
-            <div className="p-3 rounded-xl glass-well flex items-center justify-between gap-2">
+            <div className="p-2.5 rounded-xl glass-well flex items-center justify-between gap-2">
               <div className="flex items-center gap-2.5 min-w-0">
                 <span className="w-8 h-8 rounded-lg glass-surface font-mono text-xs font-semibold flex items-center justify-center shrink-0">
                   {activeNode.code}
@@ -294,7 +294,7 @@ export const PowerDial: React.FC<PowerDialProps> = ({
       </div>
 
       {/* Takeover Mode, Routing Mode & Multi-Hop Card */}
-      <div className="glass-surface spotlight-card rounded-2xl p-4 flex flex-col gap-3 flex-1">
+      <div className="glass-surface spotlight-card rounded-2xl p-3.5 flex flex-col gap-2.5">
         {/* Win11 Takeover Mode Switcher */}
         <div className="relative z-10 flex flex-col gap-1.5">
           <div className="flex items-center justify-between text-[11px]">
@@ -370,7 +370,7 @@ export const PowerDial: React.FC<PowerDialProps> = ({
         </div>
 
         {/* Multi-Hop Relay */}
-        <div className="relative z-10 p-3 rounded-xl glass-well flex flex-col gap-2">
+        <div className="relative z-10 p-2.5 rounded-xl glass-well flex flex-col gap-1.5">
           <div className="flex items-center justify-between gap-2">
             <div>
               <div className="text-[13px] font-semibold flex items-center gap-1.5">

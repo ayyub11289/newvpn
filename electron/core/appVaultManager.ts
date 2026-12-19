@@ -7,6 +7,7 @@ import {
   LaunchAppResult,
   ProtectedAppCandidate,
   ProtectedAppItem,
+  ResolvedDroppedApp,
   TakeoverMode,
   TelemetrySnapshot,
   VpnNode
@@ -127,6 +128,140 @@ function splitArgsString(raw?: string): string[] {
   const matches = raw.match(/(?:[^\s"]+|"[^"]*")+/g);
   if (!matches) return [];
   return matches.map((m) => m.replace(/^"|"$/g, ''));
+}
+
+/**
+ * Resolves Squirrel.Windows `Update.exe --processStart "App.exe"` targets to the actual
+ * latest `app-*\App.exe` (or stub `App.exe`) binary so `--proxy-server` flags and ProcessGuard
+ * attach directly to the real client executable instead of Squirrel's short-lived updater stub.
+ */
+export function resolveSquirrelTarget(targetPath: string, shortcutArgs?: string): { exePath: string; exeName: string; args?: string } {
+  const base = path.basename(targetPath);
+  if (base.toLowerCase() !== 'update.exe') {
+    return { exePath: targetPath, exeName: base, args: shortcutArgs?.trim() || undefined };
+  }
+
+  const rootDir = path.dirname(targetPath);
+  const match = shortcutArgs?.match(/--processStart\s+(?:"([^"]+)"|([^\s]+))/i);
+  const wantedExe = match ? (match[1] || match[2]).trim() : '';
+
+  if (wantedExe) {
+    // Prefer latest `app-*` subdirectory executable so Electron receives `--proxy-server` flags directly
+    try {
+      if (fs.existsSync(rootDir)) {
+        const appDirs = fs
+          .readdirSync(rootDir, { withFileTypes: true })
+          .filter((d) => d.isDirectory() && /^app-/i.test(d.name))
+          .map((d) => d.name)
+          .sort((a, b) => b.localeCompare(a, undefined, { numeric: true }));
+
+        for (const sub of appDirs) {
+          const candidate = path.join(rootDir, sub, wantedExe);
+          if (fs.existsSync(candidate)) {
+            return { exePath: candidate, exeName: path.basename(candidate) };
+          }
+        }
+
+        const stubCandidate = path.join(rootDir, wantedExe);
+        if (fs.existsSync(stubCandidate)) {
+          return { exePath: stubCandidate, exeName: path.basename(stubCandidate) };
+        }
+      }
+    } catch {
+      // fallback below
+    }
+    return { exePath: targetPath, exeName: wantedExe, args: shortcutArgs?.trim() || undefined };
+  }
+
+  return { exePath: targetPath, exeName: base, args: shortcutArgs?.trim() || undefined };
+}
+
+/**
+ * Resolves a dragged-and-dropped file (`.lnk` desktop shortcut, `.exe`, `.cmd`, or `.bat`)
+ * into a clean ProtectedApp executable target.
+ */
+export async function resolveDroppedAppFile(
+  droppedPath: string,
+  readShortcutFn?: (lnkPath: string) => { target: string; args?: string } | null
+): Promise<ResolvedDroppedApp> {
+  const cleaned = droppedPath.trim().replace(/^"|"$/g, '');
+  if (!cleaned) {
+    return { ok: false, message: '未获取到拖入的文件路径，请从桌面或资源管理器直接拖入快捷方式或 .exe 程序' };
+  }
+  if (!fs.existsSync(cleaned)) {
+    return { ok: false, message: `文件不存在：${cleaned}` };
+  }
+
+  const ext = path.extname(cleaned).toLowerCase();
+  const displayFromDrop = path.basename(cleaned, path.extname(cleaned)).replace(/\s*-\s*快捷方式$/i, '').trim();
+
+  if (ext === '.exe' || ext === '.cmd' || ext === '.bat') {
+    const resolved = resolveSquirrelTarget(cleaned);
+    return {
+      ok: true,
+      exePath: resolved.exePath,
+      exeName: resolved.exeName,
+      name: displayFromDrop || path.basename(resolved.exePath, path.extname(resolved.exePath))
+    };
+  }
+
+  if (ext === '.lnk') {
+    let target = '';
+    let args = '';
+
+    if (readShortcutFn) {
+      try {
+        const res = readShortcutFn(cleaned);
+        if (res?.target) {
+          target = res.target;
+          args = res.args || '';
+        }
+      } catch {
+        // fallback to PowerShell WScript.Shell below
+      }
+    }
+
+    if (!target && process.platform === 'win32') {
+      try {
+        const escaped = cleaned.replace(/'/g, "''");
+        const ps = `$s = (New-Object -ComObject WScript.Shell).CreateShortcut('${escaped}'); Write-Output ($s.TargetPath + '|||' + $s.Arguments)`;
+        const { stdout } = await execFileAsync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', ps], {
+          windowsHide: true,
+          timeout: 4000
+        });
+        const [tPart, aPart] = stdout.trim().split('|||');
+        if (tPart && tPart.trim()) {
+          target = tPart.trim();
+          args = (aPart || '').trim();
+        }
+      } catch {
+        // ignore
+      }
+    }
+
+    if (!target || !fs.existsSync(target)) {
+      return { ok: false, message: `无法解析该快捷方式指向的程序：${displayFromDrop}` };
+    }
+
+    const targetExt = path.extname(target).toLowerCase();
+    if (!['.exe', '.cmd', '.bat'].includes(targetExt)) {
+      return { ok: false, message: `快捷方式指向的不是可执行程序 (${path.basename(target)})` };
+    }
+
+    const resolved = resolveSquirrelTarget(target, args);
+    return {
+      ok: true,
+      exePath: resolved.exePath,
+      exeName: resolved.exeName,
+      name: displayFromDrop || path.basename(resolved.exePath, path.extname(resolved.exePath)),
+      args: resolved.args
+    };
+  }
+
+  return {
+    ok: false,
+    message: '请拖入桌面快捷方式 (.lnk) 或客户端程序 (.exe)'
+  };
 }
 
 export function scanInstalledAppCandidates(): ProtectedAppCandidate[] {
