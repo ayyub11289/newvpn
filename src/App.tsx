@@ -6,6 +6,7 @@ import {
   MapProjection,
   NavTab,
   ProtocolMode,
+  RoutingMode,
   SecurityToggle,
   SplitAppRule,
   SubscriptionProfile,
@@ -52,6 +53,7 @@ export const App: React.FC = () => {
   const [entryNodeId, setEntryNodeId] = useState<string | null>(null);
   const [multiHop, setMultiHop] = useState(false);
   const [protocol, setProtocol] = useState<ProtocolMode>('wireguard');
+  const [routingMode, setRoutingMode] = useState<RoutingMode>('rule');
   const [takeoverMode, setTakeoverMode] = useState<TakeoverMode>('system-proxy');
   const [ipMasked, setIpMasked] = useState(false);
   const [soundEnabled, setSoundEnabled] = useState(true);
@@ -65,12 +67,17 @@ export const App: React.FC = () => {
   const [uptimeSeconds, setUptimeSeconds] = useState(0);
   const [keyRotateSeconds, setKeyRotateSeconds] = useState(180);
   const [keyIdx, setKeyIdx] = useState(0);
-  const [blockedCount, setBlockedCount] = useState(1428);
+  const [blockedCount, setBlockedCount] = useState(0);
+  const [netShieldRuleCount, setNetShieldRuleCount] = useState(25);
   const [totalGB, setTotalGB] = useState(0);
   const [downSpeed, setDownSpeed] = useState(0);
   const [upSpeed, setUpSpeed] = useState(0);
-  const [activeIp, setActiveIp] = useState('114.88.204.17');
+  const [activeIp, setActiveIp] = useState('本地直连');
+  const [mixedPort, setMixedPort] = useState(7890);
+  const [socksPort, setSocksPort] = useState(7891);
+  const [speedTesting, setSpeedTesting] = useState(false);
   const [wifiSsid, setWifiSsid] = useState<string | null>(null);
+  const [wifiOpen, setWifiOpen] = useState(false);
   const [downHistory, setDownHistory] = useState<number[]>(() => Array(HISTORY_LEN).fill(0));
   const [upHistory, setUpHistory] = useState<number[]>(() => Array(HISTORY_LEN).fill(0));
 
@@ -89,7 +96,7 @@ export const App: React.FC = () => {
 
   const [updateState, setUpdateState] = useState<UpdateState>({
     status: 'idle',
-    currentVersion: '1.2.3',
+    currentVersion: '1.3.0',
     latestVersion: null,
     releaseUrl: 'https://github.com/ayyub11289/newvpn/releases',
     progress: 0,
@@ -97,7 +104,7 @@ export const App: React.FC = () => {
   });
 
   const [auditItems, setAuditItems] = useState<LeakAuditItem[]>([
-    { id: 'tunnel-probe', title: '隧道端到端远端连通实测', detail: '连接真实内核后经 127.0.0.1:7890 实测公网可达性与出口 IP', status: 'idle', badge: '待检测', verified: false, checkType: 'live-probe' },
+    { id: 'tunnel-probe', title: '隧道端到端远端连通实测', detail: '连接真实内核后经本地代理端口实测公网可达性与出口 IP', status: 'idle', badge: '待检测', verified: false, checkType: 'live-probe' },
     { id: 'dns-check', title: '系统 DNS 与隧道解析范围', detail: '检测当前接管模式下的实际网卡 DNS 与解析范围', status: 'idle', badge: '待检测', verified: false, checkType: 'config-only' },
     { id: 'killswitch-scope', title: '断线保护 (Kill Switch) 真实保护边界', detail: '仅检查配置：展示系统代理与 TUN 模式的真实保护上限', status: 'idle', badge: '仅检查了配置', verified: false, checkType: 'config-only' },
     { id: 'policy-shield', title: 'NetShield 与浏览器 WebRTC 说明', detail: '仅检查配置：展示内核路由规则与外部浏览器防护边界', status: 'idle', badge: '仅检查了配置', verified: false, checkType: 'config-only' }
@@ -109,7 +116,7 @@ export const App: React.FC = () => {
   const showToast = useCallback((msg: string) => {
     setToast(msg);
     if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
-    toastTimerRef.current = window.setTimeout(() => setToast(null), 3200);
+    toastTimerRef.current = window.setTimeout(() => setToast(null), 3400);
   }, []);
 
   const activeNode = useMemo<VpnNode | null>(
@@ -121,9 +128,15 @@ export const App: React.FC = () => {
     [nodes, entryNodeId]
   );
 
+  const showSessionHash = useMemo(
+    () => security.find((s) => s.id === 'pqkem')?.enabled ?? true,
+    [security]
+  );
+
   const getEffectivePing = useCallback(
     (node: VpnNode) => {
-      if (!multiHop || !entryNode || node.id === entryNode.id) return node.ping;
+      if (node.ping < 0) return -1;
+      if (!multiHop || !entryNode || node.id === entryNode.id || entryNode.ping < 0) return node.ping;
       return Math.round(entryNode.ping * 0.85 + node.ping * 0.65);
     },
     [multiHop, entryNode]
@@ -165,7 +178,6 @@ export const App: React.FC = () => {
     let customNodes = vault.customNodes;
     let subs = vault.subscriptions;
 
-    // One-time migration from v1.0.0 plaintext localStorage to DPAPI vault
     try {
       const legacyNodesRaw = localStorage.getItem(LEGACY_NODES_KEY);
       const legacySubsRaw = localStorage.getItem(LEGACY_SUBS_KEY);
@@ -202,14 +214,18 @@ export const App: React.FC = () => {
     if (vault.entryNodeId) setEntryNodeId(vault.entryNodeId);
     setMultiHop(vault.multiHop);
     setProtocol(vault.protocol);
+    setRoutingMode(vault.routingMode || 'rule');
     setTakeoverMode(vault.takeoverMode);
+    if (vault.security?.length) setSecurity(vault.security);
+    if (vault.autopilot?.length) setAutopilot(vault.autopilot);
+    if (vault.splitApps?.length) setSplitApps(vault.splitApps);
   }, []);
 
   useEffect(() => {
     void refreshSystemState();
   }, [refreshSystemState]);
 
-  // Keep synced when Tray Popover modifies active node or vault
+  // Keep synced when Tray Popover modifies active node, routing mode, or vault
   useEffect(() => {
     if (!window.veilAPI) return;
     return window.veilAPI.onVaultChanged((v) => {
@@ -221,7 +237,11 @@ export const App: React.FC = () => {
       if (v.entryNodeId) setEntryNodeId(v.entryNodeId);
       setMultiHop(v.multiHop);
       setProtocol(v.protocol);
+      setRoutingMode(v.routingMode || 'rule');
       setTakeoverMode(v.takeoverMode);
+      if (v.security?.length) setSecurity(v.security);
+      if (v.autopilot?.length) setAutopilot(v.autopilot);
+      if (v.splitApps?.length) setSplitApps(v.splitApps);
     });
   }, []);
 
@@ -241,6 +261,76 @@ export const App: React.FC = () => {
   const prevStatusRef = useRef<TunnelStatus>('disconnected');
   const prevStepRef = useRef<number>(0);
   const lastErrorRef = useRef<string | undefined>(undefined);
+  const autoConnectedWifiRef = useRef<string | null>(null);
+  const wasConnectedBeforeSleepRef = useRef<boolean>(false);
+
+  const pickBestLatencyNode = useCallback(
+    (candidateNodes: VpnNode[], fallback: VpnNode | null): VpnNode | null => {
+      const reachable = candidateNodes.filter((n) => n.source !== 'demo' && n.ping > 0);
+      if (reachable.length === 0) return fallback;
+      return reachable.reduce((best, cur) => (cur.ping < best.ping ? cur : best), reachable[0]);
+    },
+    []
+  );
+
+  const connectWithNode = useCallback(
+    async (
+      targetNode: VpnNode,
+      opts?: {
+        multiHop?: boolean;
+        protocol?: ProtocolMode;
+        routingMode?: RoutingMode;
+        takeoverMode?: TakeoverMode;
+        security?: SecurityToggle[];
+        autopilot?: AutoPilotRule[];
+        splitApps?: SplitAppRule[];
+      }
+    ) => {
+      const mh = opts?.multiHop ?? multiHop;
+      const pr = opts?.protocol ?? protocol;
+      const rm = opts?.routingMode ?? routingMode;
+      const tm = opts?.takeoverMode ?? takeoverMode;
+      const sec = opts?.security ?? security;
+      const ap = opts?.autopilot ?? autopilot;
+      const sp = opts?.splitApps ?? splitApps;
+
+      if (tm === 'tun' && !capabilities.isAdmin && capabilities.hasSingBox) {
+        showToast('TUN 虚拟网卡需要管理员权限，请点击「需管理员提权」或切回系统代理模式');
+      }
+
+      soundEngine.playStep(0);
+      setActiveNodeId(targetNode.id);
+
+      if (window.veilAPI) {
+        await window.veilAPI.updateVault({
+          activeNodeId: targetNode.id,
+          multiHop: mh,
+          protocol: pr,
+          routingMode: rm,
+          takeoverMode: tm,
+          security: sec,
+          autopilot: ap,
+          splitApps: sp
+        });
+        await window.veilAPI.connect({
+          node: targetNode,
+          entryNode: entryNode || undefined,
+          multiHop: mh,
+          protocol: pr,
+          routingMode: rm,
+          takeoverMode: tm,
+          security: sec,
+          autopilot: ap,
+          splitApps: sp
+        });
+      } else {
+        setStatus('connected');
+        setActiveIp(targetNode.ip);
+        soundEngine.playConnected();
+      }
+    },
+    [multiHop, protocol, routingMode, takeoverMode, capabilities, entryNode, security, autopilot, splitApps, showToast]
+  );
 
   useEffect(() => {
     if (!window.veilAPI) return;
@@ -264,10 +354,19 @@ export const App: React.FC = () => {
       setTotalGB(snap.totalGB);
       setUptimeSeconds(snap.uptimeSeconds);
       setBlockedCount(snap.blockedCount);
+      setNetShieldRuleCount(snap.netShieldRuleCount);
       setActiveIp(snap.activeIp);
+      setMixedPort(snap.mixedPort || 7890);
+      setSocksPort(snap.socksPort || 7891);
+      setSpeedTesting(Boolean(snap.speedTesting));
       setWifiSsid(snap.wifiSsid);
+      setWifiOpen(Boolean(snap.wifiOpen));
       setDownHistory((prev) => [...prev.slice(1), snap.downMBps]);
       setUpHistory((prev) => [...prev.slice(1), snap.upMBps]);
+
+      if (!snap.wifiOpen || !snap.wifiSsid) {
+        autoConnectedWifiRef.current = null;
+      }
 
       if (snap.status === 'connected') {
         setKeyRotateSeconds((prev) => (prev <= 1 ? 180 : prev - 1));
@@ -283,47 +382,87 @@ export const App: React.FC = () => {
     });
   }, [showToast]);
 
-  const connectWithNode = useCallback(
-    async (
-      targetNode: VpnNode,
-      opts?: { multiHop?: boolean; protocol?: ProtocolMode; takeoverMode?: TakeoverMode }
-    ) => {
-      const mh = opts?.multiHop ?? multiHop;
-      const pr = opts?.protocol ?? protocol;
-      const tm = opts?.takeoverMode ?? takeoverMode;
+  // Real Auto-Pilot: auto-connect when joining an open/unencrypted public Wi-Fi hotspot
+  useEffect(() => {
+    const wifiAutoEnabled = autopilot.find((r) => r.id === 'wifi')?.enabled ?? false;
+    if (!wifiAutoEnabled || !wifiOpen || !wifiSsid) return;
+    if (status !== 'disconnected' || !activeNode) return;
+    if (autoConnectedWifiRef.current === wifiSsid) return;
 
-      if (tm === 'tun' && !capabilities.isAdmin && capabilities.hasSingBox) {
-        showToast('TUN 虚拟网卡需要管理员权限，请点击「需管理员提权」或切回系统代理模式');
+    autoConnectedWifiRef.current = wifiSsid;
+    const preferFastest = autopilot.find((r) => r.id === 'media-4k')?.enabled ?? false;
+    const target = preferFastest ? pickBestLatencyNode(nodes, activeNode) || activeNode : activeNode;
+    showToast(`检测到未加密开放 Wi-Fi「${wifiSsid}」，Auto-Pilot 已自动拉起加密隧道`);
+    void connectWithNode(target);
+  }, [wifiOpen, wifiSsid, autopilot, status, activeNode, nodes, pickBestLatencyNode, connectWithNode, showToast]);
+
+  // Windows Sleep / Wake (system-suspend / system-resume) tunnel health check & self-healing
+  useEffect(() => {
+    if (!window.veilAPI) return;
+    return window.veilAPI.onQuickAction((action) => {
+      if (action === 'system-suspend') {
+        wasConnectedBeforeSleepRef.current = prevStatusRef.current === 'connected';
+      } else if (action === 'system-resume') {
+        const shouldVerify = prevStatusRef.current === 'connected' || wasConnectedBeforeSleepRef.current;
+        wasConnectedBeforeSleepRef.current = false;
+        if (!shouldVerify || !activeNode) return;
+
+        window.setTimeout(async () => {
+          if (!window.veilAPI) return;
+          const netShield = security.find((s) => s.id === 'netshield')?.enabled ?? true;
+          const killSwitch = security.find((s) => s.id === 'killswitch')?.enabled ?? true;
+          const audit = await window.veilAPI.runLeakAudit(takeoverMode, netShield, killSwitch);
+          const tunnelItem = audit.find((i) => i.id === 'tunnel-probe');
+          if (!tunnelItem || tunnelItem.status !== 'pass') {
+            const preferFastest = autopilot.find((r) => r.id === 'media-4k')?.enabled ?? false;
+            const target = preferFastest ? pickBestLatencyNode(nodes, activeNode) || activeNode : activeNode;
+            showToast('系统睡眠唤醒：检测到旧隧道失活，正在自动重连...');
+            await connectWithNode(target);
+          } else {
+            setAuditItems(audit);
+          }
+        }, 2600);
       }
+    });
+  }, [activeNode, security, takeoverMode, autopilot, nodes, pickBestLatencyNode, connectWithNode, showToast]);
 
-      soundEngine.playStep(0);
-      setActiveNodeId(targetNode.id);
+  const persistVaultNodes = useCallback(async (allNodes: VpnNode[], subs: SubscriptionProfile[], newActiveId?: string) => {
+    const customOnly = allNodes.filter((n) => n.source !== 'demo');
+    if (window.veilAPI) {
+      await window.veilAPI.updateVault({
+        customNodes: customOnly,
+        subscriptions: subs,
+        ...(newActiveId ? { activeNodeId: newActiveId } : {})
+      });
+    }
+  }, []);
 
-      if (window.veilAPI) {
-        await window.veilAPI.updateVault({
-          activeNodeId: targetNode.id,
-          multiHop: mh,
-          protocol: pr,
-          takeoverMode: tm
-        });
-        await window.veilAPI.connect({
-          node: targetNode,
-          entryNode: entryNode || undefined,
-          multiHop: mh,
-          protocol: pr,
-          takeoverMode: tm,
-          security,
-          autopilot,
-          splitApps
-        });
-      } else {
-        setStatus('connected');
-        setActiveIp(targetNode.ip);
-        soundEngine.playConnected();
-      }
-    },
-    [multiHop, protocol, takeoverMode, capabilities, entryNode, security, autopilot, splitApps, showToast]
-  );
+  const handleSelectBestNodeAndConnect = useCallback(async () => {
+    if (!window.veilAPI || nodes.length === 0) {
+      setImportOpen(true);
+      return;
+    }
+    soundEngine.playTick(980);
+    showToast('正在并行测速并优选最低延迟节点...');
+    const measured = await Promise.all(
+      nodes.map(async (n) => {
+        if (n.source === 'demo') return n;
+        const ms = await window.veilAPI!.pingNode(n.host, n.port);
+        return { ...n, ping: ms };
+      })
+    );
+    setNodes(measured);
+    const best = pickBestLatencyNode(measured, measured[0] ?? null);
+    if (!best || best.ping < 0) {
+      await persistVaultNodes(measured, subscriptions);
+      showToast('所有节点 TCP 握手均超时，请检查本地网络或订阅');
+      return;
+    }
+    await persistVaultNodes(measured, subscriptions, best.id);
+    setTab('overview');
+    showToast(`已优选最低延迟节点：${best.country} · ${best.city} (${best.ping} ms)`);
+    await connectWithNode(best);
+  }, [nodes, subscriptions, pickBestLatencyNode, persistVaultNodes, connectWithNode, showToast]);
 
   const handleToggleConnect = useCallback(async () => {
     if (status === 'connected' || status === 'connecting') {
@@ -331,11 +470,13 @@ export const App: React.FC = () => {
       if (window.veilAPI) await window.veilAPI.disconnect();
       else setStatus('disconnected');
     } else if (activeNode) {
-      await connectWithNode(activeNode);
+      const preferFastest = autopilot.find((r) => r.id === 'media-4k')?.enabled ?? false;
+      const target = preferFastest ? pickBestLatencyNode(nodes, activeNode) || activeNode : activeNode;
+      await connectWithNode(target);
     } else {
       setImportOpen(true);
     }
-  }, [status, activeNode, connectWithNode]);
+  }, [status, activeNode, autopilot, nodes, pickBestLatencyNode, connectWithNode]);
 
   const handleSelectNode = useCallback(
     (id: string) => {
@@ -369,12 +510,12 @@ export const App: React.FC = () => {
   }, [security, takeoverMode, status, showToast]);
 
   const handleCopyProxyEnv = useCallback(() => {
-    const cmd = '$env:HTTPS_PROXY="http://127.0.0.1:7890"; $env:HTTP_PROXY="http://127.0.0.1:7890"; $env:ALL_PROXY="socks5://127.0.0.1:7891"';
+    const cmd = `$env:HTTPS_PROXY="http://127.0.0.1:${mixedPort}"; $env:HTTP_PROXY="http://127.0.0.1:${mixedPort}"; $env:ALL_PROXY="socks5://127.0.0.1:${socksPort}"`;
     if (window.veilAPI) void window.veilAPI.copyText(cmd);
     else void navigator.clipboard?.writeText(cmd);
     soundEngine.playTick(1120);
-    showToast('PowerShell 终端代理命令已复制到剪贴板 ✓');
-  }, [showToast]);
+    showToast(`PowerShell 代理命令 (端口 ${mixedPort}/${socksPort}) 已复制 ✓`);
+  }, [mixedPort, socksPort, showToast]);
 
   const handlePingAll = useCallback(async () => {
     if (!window.veilAPI) return;
@@ -388,19 +529,9 @@ export const App: React.FC = () => {
       })
     );
     setNodes(updated);
-    showToast('节点实测延迟已刷新 ✓');
-  }, [nodes, showToast]);
-
-  const persistVaultNodes = useCallback(async (allNodes: VpnNode[], subs: SubscriptionProfile[], newActiveId?: string) => {
-    const customOnly = allNodes.filter((n) => n.source !== 'demo');
-    if (window.veilAPI) {
-      await window.veilAPI.updateVault({
-        customNodes: customOnly,
-        subscriptions: subs,
-        ...(newActiveId ? { activeNodeId: newActiveId } : {})
-      });
-    }
-  }, []);
+    await persistVaultNodes(updated, subscriptions);
+    showToast('节点实测延迟已刷新并保存 ✓');
+  }, [nodes, subscriptions, persistVaultNodes, showToast]);
 
   const handleImportedUrl = useCallback(
     async (url: string, name: string, imported: VpnNode[], msg: string) => {
@@ -518,6 +649,39 @@ export const App: React.FC = () => {
     showToast(st.message);
   }, [showToast]);
 
+  const applyAndPersistPolicies = useCallback(
+    (patch: {
+      security?: SecurityToggle[];
+      autopilot?: AutoPilotRule[];
+      splitApps?: SplitAppRule[];
+      reloadKernel?: boolean;
+    }) => {
+      const nextSec = patch.security ?? security;
+      const nextAp = patch.autopilot ?? autopilot;
+      const nextSp = patch.splitApps ?? splitApps;
+
+      if (patch.security) setSecurity(nextSec);
+      if (patch.autopilot) setAutopilot(nextAp);
+      if (patch.splitApps) setSplitApps(nextSp);
+
+      void window.veilAPI?.updateVault({
+        security: nextSec,
+        autopilot: nextAp,
+        splitApps: nextSp
+      });
+
+      if (patch.reloadKernel && status === 'connected' && activeNode) {
+        showToast('策略已加密保存，正在热重载 sing-box 路由...');
+        void connectWithNode(activeNode, {
+          security: nextSec,
+          autopilot: nextAp,
+          splitApps: nextSp
+        });
+      }
+    },
+    [security, autopilot, splitApps, status, activeNode, connectWithNode, showToast]
+  );
+
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
@@ -539,8 +703,14 @@ export const App: React.FC = () => {
         run: () => void handleToggleConnect()
       },
       {
+        id: 'fastest-node',
+        label: '一键测速并连接最低延迟节点',
+        hint: 'Smart Fastest',
+        run: () => void handleSelectBestNodeAndConnect()
+      },
+      {
         id: 'open-import',
-        label: '订阅管理 / 导入 WireGuard .conf 配置',
+        label: '订阅管理 / 导入 Clash / WireGuard 配置',
         hint: 'Import',
         run: () => setImportOpen(true)
       },
@@ -549,6 +719,21 @@ export const App: React.FC = () => {
         label: `一键刷新全部已保存订阅 (${subscriptions.length})`,
         hint: 'Sync Nodes',
         run: () => void handleRefreshAllSubs()
+      },
+      {
+        id: 'cycle-routing',
+        label: `切换路由分流模式 (当前: ${routingMode.toUpperCase()})`,
+        hint: 'Rule / Global / Direct',
+        run: () => {
+          const order: RoutingMode[] = ['rule', 'global', 'direct'];
+          const next = order[(order.indexOf(routingMode) + 1) % order.length];
+          setRoutingMode(next);
+          void window.veilAPI?.updateVault({ routingMode: next });
+          if (status === 'connected' && activeNode) {
+            void connectWithNode(activeNode, { routingMode: next });
+          }
+          showToast(`已切换路由模式为：${next === 'rule' ? '智能分流' : next === 'global' ? '全局代理' : '全局直连'}`);
+        }
       },
       {
         id: 'check-update',
@@ -567,6 +752,9 @@ export const App: React.FC = () => {
           const next = !multiHop;
           setMultiHop(next);
           void window.veilAPI?.updateVault({ multiHop: next });
+          if (status === 'connected' && activeNode) {
+            void connectWithNode(activeNode, { multiHop: next });
+          }
           showToast(next ? '已开启双重跳板' : '已切换为单跳模式');
         }
       },
@@ -581,7 +769,7 @@ export const App: React.FC = () => {
       },
       {
         id: 'copy-env',
-        label: '复制 PowerShell 终端代理环境变量',
+        label: `复制 PowerShell 终端代理环境变量 (:${mixedPort})`,
         hint: 'Clipboard',
         run: handleCopyProxyEnv
       },
@@ -598,14 +786,19 @@ export const App: React.FC = () => {
     [
       status,
       subscriptions.length,
+      routingMode,
       updateState.currentVersion,
       multiHop,
+      mixedPort,
       projection,
+      activeNode,
       handleToggleConnect,
+      handleSelectBestNodeAndConnect,
       handleRefreshAllSubs,
       handleCheckUpdates,
       handleRunAudit,
       handleCopyProxyEnv,
+      connectWithNode,
       showToast
     ]
   );
@@ -725,22 +918,25 @@ export const App: React.FC = () => {
                 uptimeSeconds={uptimeSeconds}
                 keyHash={KEY_HASHES[keyIdx % KEY_HASHES.length]}
                 keyRotateSeconds={keyRotateSeconds}
+                showSessionHash={showSessionHash}
                 activeNode={activeNode}
                 entryNode={entryNode}
                 entryCandidates={nodes.slice(0, 10)}
                 effectivePing={activeNode ? getEffectivePing(activeNode) : 0}
-                protocol={protocol}
+                routingMode={routingMode}
                 takeoverMode={takeoverMode}
                 multiHop={multiHop}
                 blockedCount={blockedCount}
+                netShieldRuleCount={netShieldRuleCount}
+                mixedPort={mixedPort}
                 capabilities={capabilities}
                 lastError={lastError}
                 onToggleConnect={() => void handleToggleConnect()}
-                onChangeProtocol={(p) => {
+                onChangeRoutingMode={(m) => {
                   soundEngine.playTick(900);
-                  setProtocol(p);
-                  void window.veilAPI?.updateVault({ protocol: p });
-                  if (status === 'connected' && activeNode) void connectWithNode(activeNode, { protocol: p });
+                  setRoutingMode(m);
+                  void window.veilAPI?.updateVault({ routingMode: m });
+                  if (status === 'connected' && activeNode) void connectWithNode(activeNode, { routingMode: m });
                 }}
                 onChangeTakeover={(m) => {
                   soundEngine.playTick(920);
@@ -759,6 +955,9 @@ export const App: React.FC = () => {
                   soundEngine.playTick(880);
                   setEntryNodeId(id);
                   void window.veilAPI?.updateVault({ entryNodeId: id });
+                  if (status === 'connected' && activeNode && multiHop) {
+                    void connectWithNode(activeNode, { multiHop: true });
+                  }
                 }}
                 onOpenNodes={() => {
                   soundEngine.playTick(880);
@@ -804,6 +1003,7 @@ export const App: React.FC = () => {
                   totalGB={totalGB}
                   effectivePing={activeNode ? getEffectivePing(activeNode) : 0}
                   status={status}
+                  speedTesting={speedTesting}
                   lightMode={lightMode}
                   onTriggerBurst={() => {
                     soundEngine.playTick(980);
@@ -813,7 +1013,7 @@ export const App: React.FC = () => {
                       void connectWithNode(activeNode);
                     } else {
                       void window.veilAPI?.triggerBurst();
-                      showToast('正在执行加密隧道峰值吞吐压测...');
+                      showToast('正在经本地代理连接 Cloudflare 实测加密隧道吞吐带宽...');
                     }
                   }}
                 />
@@ -829,6 +1029,7 @@ export const App: React.FC = () => {
               subscriptionCount={subscriptions.length}
               refreshingAllSubs={refreshingAllSubs}
               onSelectNode={handleSelectNode}
+              onSelectFastest={() => void handleSelectBestNodeAndConnect()}
               onToggleFav={(id) => {
                 soundEngine.playTick(1040);
                 setNodes((prev) => {
@@ -860,30 +1061,58 @@ export const App: React.FC = () => {
               autopilot={autopilot}
               security={security}
               splitApps={splitApps}
+              takeoverMode={takeoverMode}
               wifiSsid={wifiSsid}
+              wifiOpen={wifiOpen}
               autoStart={autoStart}
               encryptedVault={encryptedVault}
               vaultWarning={vaultWarning}
               onToggleAutoStart={() => void handleToggleAutoStart()}
               onToggleAutoPilot={(id) => {
                 soundEngine.playTick(920);
-                setAutopilot((prev) => prev.map((r) => (r.id === id ? { ...r, enabled: !r.enabled } : r)));
+                const next = autopilot.map((r) => (r.id === id ? { ...r, enabled: !r.enabled } : r));
+                const affectsRouting = id === 'ai-route' || id === 'cn-direct';
+                applyAndPersistPolicies({ autopilot: next, reloadKernel: affectsRouting });
               }}
               onToggleSecurity={(id) => {
                 soundEngine.playTick(860);
-                setSecurity((prev) => prev.map((s) => (s.id === id ? { ...s, enabled: !s.enabled } : s)));
+                const next = security.map((s) => (s.id === id ? { ...s, enabled: !s.enabled } : s));
+                const affectsRouting = id === 'killswitch' || id === 'netshield' || id === 'lan';
+                applyAndPersistPolicies({ security: next, reloadKernel: affectsRouting });
               }}
               onToggleSplitApp={(id) => {
                 soundEngine.playTick(780);
-                setSplitApps((prev) =>
-                  prev.map((a) => (a.id === id ? { ...a, mode: a.mode === 'proxy' ? 'bypass' : 'proxy' } : a))
+                const next: SplitAppRule[] = splitApps.map((a) =>
+                  a.id === id ? { ...a, mode: a.mode === 'proxy' ? 'bypass' : 'proxy' } : a
                 );
+                applyAndPersistPolicies({ splitApps: next, reloadKernel: true });
+              }}
+              onAddSplitApp={(name, executables, mode) => {
+                soundEngine.playConnected();
+                const newRule: SplitAppRule = {
+                  id: `custom_${Date.now().toString(36)}`,
+                  name,
+                  proc: executables.join(', '),
+                  executables,
+                  mode
+                };
+                const next = [newRule, ...splitApps];
+                applyAndPersistPolicies({ splitApps: next, reloadKernel: true });
+                showToast(`已添加自定义分流进程：${name} (${executables.join(', ')})`);
+              }}
+              onRemoveSplitApp={(id) => {
+                soundEngine.playTick(760);
+                const next = splitApps.filter((a) => a.id !== id);
+                applyAndPersistPolicies({ splitApps: next, reloadKernel: true });
+                showToast('已移除自定义分流进程');
               }}
               onSimulateWifi={() => {
                 setTab('overview');
                 if (activeNode) {
-                  showToast('检测到未加密热点 "Airport_Free_WiFi"，Auto-Pilot 已自动接管加密隧道');
-                  void connectWithNode(activeNode);
+                  const preferFastest = autopilot.find((r) => r.id === 'media-4k')?.enabled ?? false;
+                  const target = preferFastest ? pickBestLatencyNode(nodes, activeNode) || activeNode : activeNode;
+                  showToast('模拟开放热点检测：Auto-Pilot 已自动接管加密隧道');
+                  void connectWithNode(target);
                 } else {
                   showToast('请先导入真实节点以启用 Auto-Pilot 自动接管');
                   setImportOpen(true);
@@ -895,13 +1124,15 @@ export const App: React.FC = () => {
           {tab === 'diagnostics' && (
             <DiagnosticsView
               status={status}
-              protocol={protocol}
+              routingMode={routingMode}
               takeoverMode={takeoverMode}
               multiHop={multiHop}
               activeNode={activeNode}
               entryNode={entryNode}
               effectivePing={activeNode ? getEffectivePing(activeNode) : 0}
               activeIp={activeIp}
+              mixedPort={mixedPort}
+              socksPort={socksPort}
               capabilities={capabilities}
               auditItems={auditItems}
               auditLoading={auditLoading}

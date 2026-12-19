@@ -40,6 +40,35 @@ const vlessNodes = parser.parseSubscriptionContent(
 const hy2Nodes = parser.parseSubscriptionContent(
   'hysteria2://supersecret@sg.example.com:8443?sni=sg.example.com&insecure=1&obfs=salamander&obfs-password=obfssecret#SG-HY2'
 );
+const clashYamlNodes = parser.parseSubscriptionContent(`
+proxies:
+  - name: JP-Clash-Reality
+    type: vless
+    server: jp.example.com
+    port: 443
+    uuid: 11111111-1111-1111-1111-111111111111
+    tls: true
+    servername: www.apple.com
+    flow: xtls-rprx-vision
+    client-fingerprint: chrome
+    reality-opts:
+      public-key: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+      short-id: 1a2b
+  - name: US-Clash-VMess-WS
+    type: vmess
+    server: us.example.com
+    port: 443
+    uuid: 22222222-2222-2222-2222-222222222222
+    alterId: 0
+    cipher: auto
+    tls: true
+    servername: ws.example.com
+    network: ws
+    ws-opts:
+      path: /ws-tunnel
+      headers:
+        Host: ws.example.com
+`);
 
 const commonSecurity = [
   { id: 'killswitch', title: '', desc: '', enabled: true },
@@ -100,7 +129,32 @@ const scenarios = [
       node: hy2Nodes[0],
       multiHop: false,
       protocol: 'wireguard',
+      routingMode: 'rule',
       takeoverMode: 'tun',
+      security: commonSecurity,
+      autopilot: commonAutoPilot,
+      splitApps: commonSplit
+    }
+  },
+  {
+    name: '5. Global Routing Mode + Clash YAML VLESS Reality (flow + uTLS)',
+    req: {
+      node: clashYamlNodes[0],
+      multiHop: false,
+      routingMode: 'global',
+      takeoverMode: 'system-proxy',
+      security: commonSecurity,
+      autopilot: commonAutoPilot,
+      splitApps: commonSplit
+    }
+  },
+  {
+    name: '6. Direct Routing Mode + Clash YAML VMess WebSocket',
+    req: {
+      node: clashYamlNodes[1],
+      multiHop: false,
+      routingMode: 'direct',
+      takeoverMode: 'system-proxy',
       security: commonSecurity,
       autopilot: commonAutoPilot,
       splitApps: commonSplit
@@ -117,7 +171,7 @@ try {
     execFileSync(singBoxExe, ['check', '-c', outFile], { stdio: 'inherit' });
     console.log(`[VERIFY] PASS -> ${s.name}`);
   }
-  console.log('[VERIFY] ALL 4 sing-box 1.14.4 config schemas PASSED!');
+  console.log('[VERIFY] ALL 6 sing-box 1.14.4 config schemas PASSED!');
 } finally {
   fs.rmSync(tmpDir, { recursive: true, force: true });
 }

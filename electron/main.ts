@@ -243,8 +243,9 @@ function setupTray(): void {
     {
       label: '复制终端代理环境变量',
       click: () => {
+        const ports = manager?.getActivePorts() ?? { mixedPort: 7890, socksPort: 7891, clashApiPort: 19090 };
         clipboard.writeText(
-          'export https_proxy=http://127.0.0.1:7890 http_proxy=http://127.0.0.1:7890 all_proxy=socks5://127.0.0.1:7891'
+          `$env:HTTPS_PROXY="http://127.0.0.1:${ports.mixedPort}"; $env:HTTP_PROXY="http://127.0.0.1:${ports.mixedPort}"; $env:ALL_PROXY="socks5://127.0.0.1:${ports.socksPort}"`
         );
       }
     },
@@ -464,10 +465,12 @@ app.whenReady().then(async () => {
 
   powerMonitor.on('suspend', () => {
     mainWindow?.webContents.send('app:quick-action', 'system-suspend');
+    trayWindow?.webContents.send('app:quick-action', 'system-suspend');
   });
 
   powerMonitor.on('resume', () => {
     mainWindow?.webContents.send('app:quick-action', 'system-resume');
+    trayWindow?.webContents.send('app:quick-action', 'system-resume');
   });
 });
 

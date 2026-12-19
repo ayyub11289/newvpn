@@ -9,6 +9,7 @@ interface TelemetrySplineProps {
   totalGB: number;
   effectivePing: number;
   status: TunnelStatus;
+  speedTesting?: boolean;
   lightMode: boolean;
   onTriggerBurst: () => void;
 }
@@ -21,6 +22,7 @@ export const TelemetrySpline: React.FC<TelemetrySplineProps> = ({
   totalGB,
   effectivePing,
   status,
+  speedTesting = false,
   lightMode,
   onTriggerBurst
 }) => {
@@ -174,10 +176,11 @@ export const TelemetrySpline: React.FC<TelemetrySplineProps> = ({
           </span>
           <button
             type="button"
+            disabled={speedTesting}
             onClick={onTriggerBurst}
-            className="px-3 py-1.5 rounded-xl text-[12.5px] font-medium glass-well hover:opacity-90 transition cursor-pointer"
+            className="px-3 py-1.5 rounded-xl text-[12.5px] font-medium glass-well hover:opacity-90 disabled:opacity-55 transition cursor-pointer"
           >
-            峰值带宽测试
+            {speedTesting ? '实测吞吐中...' : '峰值带宽实测'}
           </button>
         </div>
       </div>

@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { VaultState } from '../types';
+import { AutoPilotRule, SecurityToggle, SplitAppRule, VaultState } from '../types';
 import { restrictFilePermissions } from './secretRedactor';
 
 export interface VaultCryptoProvider {
@@ -9,6 +9,33 @@ export interface VaultCryptoProvider {
   decryptString: (encrypted: Buffer) => string;
 }
 
+export const DEFAULT_VAULT_AUTOPILOT: AutoPilotRule[] = [
+  { id: 'wifi', title: '陌生公共 Wi-Fi 自动接管', desc: '检测到未加密开放热点时自动拉起加密隧道', enabled: true },
+  { id: 'ai-route', title: 'AI 与研发域名智能选线', desc: '智能分流下访问 OpenAI / Anthropic / GitHub 强制走加密出口', enabled: true },
+  { id: 'media-4k', title: '低延迟节点自动优选', desc: '一键连接未指定节点或唤醒恢复时优先选择实测最低延迟节点', enabled: false },
+  { id: 'cn-direct', title: '国内域名与政务网银直连', desc: '智能分流下 .cn、国内银行、微信支付宝及主流国内站点自动直连', enabled: true }
+];
+
+export const DEFAULT_VAULT_SECURITY: SecurityToggle[] = [
+  {
+    id: 'killswitch',
+    title: '有限断线保护 (Kill Switch)',
+    desc: '系统代理模式在内核崩溃后锁定失效代理（覆盖遵循系统代理的应用）；TUN strict_route 在进程运行期生效',
+    enabled: true
+  },
+  { id: 'netshield', title: 'NetShield 广告与追踪拦截', desc: '通过 sing-box reject 规则阻断常见广告联盟、遥测与追踪域名', enabled: true },
+  { id: 'pqkem', title: '会话指纹轮换显示', desc: '在连接中枢周期刷新会话指纹标识（实际加密算法由节点协议决定）', enabled: true },
+  { id: 'lan', title: '局域网设备直连 (LAN)', desc: '允许直连访问本地私有网段 NAS、路由器、打印机与局域网调试端口', enabled: true }
+];
+
+export const DEFAULT_VAULT_SPLIT_APPS: SplitAppRule[] = [
+  { id: 'browser', name: 'Arc / Chrome / Edge 浏览器', proc: 'chrome.exe, msedge.exe, arc.exe', executables: ['chrome.exe', 'msedge.exe', 'arc.exe'], mode: 'proxy' },
+  { id: 'terminal', name: 'Terminal / Git / Docker', proc: 'git.exe, ssh.exe, docker.exe', executables: ['git.exe', 'ssh.exe', 'docker.exe', 'node.exe'], mode: 'proxy' },
+  { id: 'wechat', name: '微信 / QQ / 国内通讯', proc: 'WeChat.exe, Weixin.exe, QQ.exe', executables: ['WeChat.exe', 'Weixin.exe', 'QQ.exe'], mode: 'bypass' },
+  { id: 'steam', name: 'Steam 游戏平台', proc: 'steam.exe, steamwebhelper.exe', executables: ['steam.exe', 'steamwebhelper.exe'], mode: 'bypass' },
+  { id: 'spotify', name: 'Spotify / 流媒体客户端', proc: 'Spotify.exe', executables: ['Spotify.exe'], mode: 'proxy' }
+];
+
 const DEFAULT_VAULT: VaultState = {
   customNodes: [],
   subscriptions: [],
@@ -16,7 +43,11 @@ const DEFAULT_VAULT: VaultState = {
   entryNodeId: null,
   multiHop: false,
   protocol: 'wireguard',
+  routingMode: 'rule',
   takeoverMode: 'system-proxy',
+  security: DEFAULT_VAULT_SECURITY,
+  autopilot: DEFAULT_VAULT_AUTOPILOT,
+  splitApps: DEFAULT_VAULT_SPLIT_APPS,
   encryptedAtRest: false
 };
 
@@ -46,6 +77,47 @@ function getElectronSafeStorageProvider(): VaultCryptoProvider {
       return electron.safeStorage.decryptString(encrypted);
     }
   };
+}
+
+function mergeToggleList<T extends { id: string }>(defaults: T[], saved: unknown): T[] {
+  if (!Array.isArray(saved) || saved.length === 0) {
+    return defaults.map((d) => ({ ...d }));
+  }
+  const byId = new Map<string, Record<string, unknown>>();
+  for (const item of saved) {
+    if (item && typeof item === 'object' && typeof (item as { id?: unknown }).id === 'string') {
+      byId.set((item as { id: string }).id, item as Record<string, unknown>);
+    }
+  }
+  return defaults.map((def) => {
+    const found = byId.get(def.id);
+    if (!found) return { ...def };
+    return {
+      ...def,
+      ...(typeof found.enabled === 'boolean' ? { enabled: found.enabled } : {})
+    };
+  });
+}
+
+function normalizeSplitApps(saved: unknown): SplitAppRule[] {
+  if (!Array.isArray(saved) || saved.length === 0) {
+    return DEFAULT_VAULT_SPLIT_APPS.map((a) => ({ ...a, executables: [...a.executables] }));
+  }
+  const valid: SplitAppRule[] = [];
+  for (const item of saved) {
+    if (!item || typeof item !== 'object') continue;
+    const rec = item as Partial<SplitAppRule>;
+    if (typeof rec.id === 'string' && typeof rec.name === 'string' && Array.isArray(rec.executables) && rec.executables.length > 0) {
+      valid.push({
+        id: rec.id,
+        name: rec.name,
+        proc: typeof rec.proc === 'string' ? rec.proc : rec.executables.join(', '),
+        executables: rec.executables.map((e) => String(e).trim()).filter(Boolean),
+        mode: rec.mode === 'bypass' ? 'bypass' : 'proxy'
+      });
+    }
+  }
+  return valid.length > 0 ? valid : DEFAULT_VAULT_SPLIT_APPS.map((a) => ({ ...a, executables: [...a.executables] }));
 }
 
 /**
@@ -120,11 +192,20 @@ export class SecureVault {
       }
 
       const parsed = JSON.parse(jsonStr) as Partial<VaultState>;
+      const routingMode =
+        parsed.routingMode === 'global' || parsed.routingMode === 'direct' || parsed.routingMode === 'rule'
+          ? parsed.routingMode
+          : 'rule';
+
       const loaded: VaultState = {
         ...DEFAULT_VAULT,
         ...parsed,
+        routingMode,
         customNodes: Array.isArray(parsed.customNodes) ? parsed.customNodes : [],
         subscriptions: Array.isArray(parsed.subscriptions) ? parsed.subscriptions : [],
+        security: mergeToggleList(DEFAULT_VAULT_SECURITY, parsed.security),
+        autopilot: mergeToggleList(DEFAULT_VAULT_AUTOPILOT, parsed.autopilot),
+        splitApps: normalizeSplitApps(parsed.splitApps),
         encryptedAtRest: canEnc,
         storageWarning: canEnc
           ? undefined

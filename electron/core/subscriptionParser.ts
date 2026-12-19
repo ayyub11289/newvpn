@@ -7,15 +7,20 @@ function makeId(prefix: string, idx: number, name: string): string {
   return `${prefix}-${idx}-${clean}-${Date.now().toString(36).slice(-4)}`;
 }
 
+function decodeBase64Safe(b64: string): string {
+  const normalized = b64.trim().replace(/-/g, '+').replace(/_/g, '/');
+  const padLen = (4 - (normalized.length % 4)) % 4;
+  return Buffer.from(normalized + '='.repeat(padLen), 'base64').toString('utf8');
+}
+
 function tryDecodeBase64(input: string): string {
   const trimmed = input.trim();
   if (trimmed.includes('://') || trimmed.includes('proxies:') || trimmed.includes('[Interface]')) {
     return trimmed;
   }
   try {
-    const normalized = trimmed.replace(/-/g, '+').replace(/_/g, '/');
-    const decoded = Buffer.from(normalized, 'base64').toString('utf8');
-    if (decoded.includes('://') || decoded.includes('proxies:')) {
+    const decoded = decodeBase64Safe(trimmed);
+    if (decoded.includes('://') || decoded.includes('proxies:') || decoded.includes('[Interface]')) {
       return decoded;
     }
   } catch {
@@ -34,6 +39,7 @@ function buildWireGuardEndpointSpec(opts: {
   privateKey: string;
   publicKey: string;
   preSharedKey?: string;
+  reserved?: number[];
   mtu?: number;
 }): Record<string, unknown> {
   const peer: Record<string, unknown> = {
@@ -45,6 +51,9 @@ function buildWireGuardEndpointSpec(opts: {
   if (opts.preSharedKey) {
     peer.pre_shared_key = opts.preSharedKey;
   }
+  if (Array.isArray(opts.reserved) && opts.reserved.length === 3 && opts.reserved.every((n) => Number.isInteger(n))) {
+    peer.reserved = opts.reserved;
+  }
 
   return {
     type: 'wireguard',
@@ -54,6 +63,158 @@ function buildWireGuardEndpointSpec(opts: {
     mtu: opts.mtu || 1420,
     peers: [peer]
   };
+}
+
+function buildSingBoxTransportFromClash(p: Record<string, unknown>): Record<string, unknown> | undefined {
+  const net = String(p.network || '').toLowerCase();
+  if (!net || net === 'tcp') return undefined;
+
+  if (net === 'ws') {
+    const wsOpts = (p['ws-opts'] as Record<string, unknown> | undefined) || {};
+    const rawHeaders = (wsOpts.headers as Record<string, unknown> | undefined) || {};
+    const headers: Record<string, string> = {};
+    for (const [k, v] of Object.entries(rawHeaders)) {
+      if (v !== undefined && v !== null && String(v).trim()) {
+        headers[k] = String(v).trim();
+      }
+    }
+    if (!headers.Host && typeof p['ws-headers'] === 'object' && p['ws-headers']) {
+      const legacyH = p['ws-headers'] as Record<string, unknown>;
+      if (legacyH.Host) headers.Host = String(legacyH.Host);
+    }
+    const transport: Record<string, unknown> = {
+      type: 'ws',
+      path: String(wsOpts.path || p['ws-path'] || '/')
+    };
+    if (Object.keys(headers).length > 0) {
+      transport.headers = headers;
+    }
+    if (typeof wsOpts['max-early-data'] === 'number' && wsOpts['max-early-data'] > 0) {
+      transport.max_early_data = wsOpts['max-early-data'];
+    }
+    if (typeof wsOpts['early-data-header-name'] === 'string' && wsOpts['early-data-header-name']) {
+      transport.early_data_header_name = wsOpts['early-data-header-name'];
+    }
+    return transport;
+  }
+
+  if (net === 'grpc') {
+    const grpcOpts = (p['grpc-opts'] as Record<string, unknown> | undefined) || {};
+    return {
+      type: 'grpc',
+      service_name: String(grpcOpts['grpc-service-name'] || grpcOpts.serviceName || '')
+    };
+  }
+
+  if (net === 'h2' || net === 'http') {
+    const h2Opts =
+      (p['h2-opts'] as Record<string, unknown> | undefined) ||
+      (p['http-opts'] as Record<string, unknown> | undefined) ||
+      {};
+    const rawHost = h2Opts.host;
+    const hosts = Array.isArray(rawHost)
+      ? rawHost.map((h) => String(h)).filter(Boolean)
+      : typeof rawHost === 'string' && rawHost
+      ? [rawHost]
+      : undefined;
+    const rawPath = h2Opts.path;
+    const pathVal = Array.isArray(rawPath) ? String(rawPath[0] || '/') : String(rawPath || '/');
+    return {
+      type: 'http',
+      ...(hosts && hosts.length > 0 ? { host: hosts } : {}),
+      path: pathVal
+    };
+  }
+
+  if (net === 'httpupgrade') {
+    const wsOpts = (p['ws-opts'] as Record<string, unknown> | undefined) || {};
+    const rawHeaders = (wsOpts.headers as Record<string, unknown> | undefined) || {};
+    const hostHeader = rawHeaders.Host || rawHeaders.host;
+    return {
+      type: 'httpupgrade',
+      path: String(wsOpts.path || '/'),
+      ...(hostHeader ? { host: String(hostHeader) } : {})
+    };
+  }
+
+  return undefined;
+}
+
+function buildSingBoxTlsFromClash(
+  p: Record<string, unknown>,
+  host: string,
+  forceTls = false
+): Record<string, unknown> | undefined {
+  const realityOpts = p['reality-opts'] as Record<string, unknown> | undefined;
+  const hasReality = Boolean(realityOpts && realityOpts['public-key']);
+  const tlsEnabled = forceTls || hasReality || Boolean(p.tls);
+  if (!tlsEnabled) return undefined;
+
+  const sni = String(p.servername || p.sni || host);
+  const insecure = Boolean(p['skip-cert-verify']);
+  const fp = String(p['client-fingerprint'] || p.fingerprint || (hasReality ? 'chrome' : '')).trim();
+  const rawAlpn = p.alpn;
+  const alpn = Array.isArray(rawAlpn)
+    ? rawAlpn.map((a) => String(a)).filter(Boolean)
+    : typeof rawAlpn === 'string' && rawAlpn
+    ? rawAlpn.split(',').map((s) => s.trim()).filter(Boolean)
+    : undefined;
+
+  const tlsObj: Record<string, unknown> = {
+    enabled: true,
+    server_name: sni,
+    ...(insecure ? { insecure: true } : {}),
+    ...(alpn && alpn.length > 0 ? { alpn } : {})
+  };
+
+  if (fp) {
+    tlsObj.utls = { enabled: true, fingerprint: fp };
+  }
+
+  if (hasReality && realityOpts) {
+    tlsObj.reality = {
+      enabled: true,
+      public_key: String(realityOpts['public-key']),
+      short_id: String(realityOpts['short-id'] ?? '')
+    };
+  }
+
+  return tlsObj;
+}
+
+function buildSingBoxTransportFromUrl(url: URL): Record<string, unknown> | undefined {
+  const type = (url.searchParams.get('type') || 'tcp').toLowerCase();
+  if (type === 'ws') {
+    const wsHost = url.searchParams.get('host');
+    return {
+      type: 'ws',
+      path: url.searchParams.get('path') || '/',
+      ...(wsHost ? { headers: { Host: wsHost } } : {})
+    };
+  }
+  if (type === 'grpc') {
+    return {
+      type: 'grpc',
+      service_name: url.searchParams.get('serviceName') || url.searchParams.get('path') || ''
+    };
+  }
+  if (type === 'http' || type === 'h2') {
+    const hHost = url.searchParams.get('host');
+    return {
+      type: 'http',
+      ...(hHost ? { host: hHost.split(',').map((s) => s.trim()).filter(Boolean) } : {}),
+      path: url.searchParams.get('path') || '/'
+    };
+  }
+  if (type === 'httpupgrade') {
+    const huHost = url.searchParams.get('host');
+    return {
+      type: 'httpupgrade',
+      path: url.searchParams.get('path') || '/',
+      ...(huHost ? { host: huHost } : {})
+    };
+  }
+  return undefined;
 }
 
 export function parseWireGuardConf(raw: string, customName?: string): VpnNode[] {
@@ -125,17 +286,113 @@ export function parseWireGuardConf(raw: string, customName?: string): VpnNode[] 
   ];
 }
 
+function parseShadowsocksUri(trimmed: string, idx: number): VpnNode | null {
+  try {
+    let body = trimmed.slice(5); // strip "ss://"
+    let hashName = '';
+    const hashIdx = body.indexOf('#');
+    if (hashIdx >= 0) {
+      hashName = decodeURIComponent(body.slice(hashIdx + 1));
+      body = body.slice(0, hashIdx);
+    }
+
+    let queryStr = '';
+    const qIdx = body.indexOf('?');
+    if (qIdx >= 0) {
+      queryStr = body.slice(qIdx + 1);
+      body = body.slice(0, qIdx);
+    }
+
+    // Legacy full-Base64 format: ss://BASE64(method:password@host:port)#tag
+    if (!body.includes('@')) {
+      body = decodeBase64Safe(body).trim();
+    }
+
+    const atIdx = body.lastIndexOf('@');
+    if (atIdx <= 0) return null;
+
+    let userInfo = decodeURIComponent(body.slice(0, atIdx));
+    const hostPort = body.slice(atIdx + 1);
+    if (!userInfo.includes(':')) {
+      userInfo = decodeBase64Safe(userInfo);
+    }
+    const colonCred = userInfo.indexOf(':');
+    if (colonCred <= 0) return null;
+
+    const method = userInfo.slice(0, colonCred).trim();
+    const password = userInfo.slice(colonCred + 1);
+
+    const parsedHostUrl = new URL(`http://${hostPort}`);
+    const host = parsedHostUrl.hostname.replace(/^\[|\]$/g, '');
+    const port = Number(parsedHostUrl.port) || 443;
+    if (!host) return null;
+
+    const name = hashName || `SS · ${host}`;
+    const geo = matchGeoFromLabel(`${name} ${host}`);
+
+    const outbound: Record<string, unknown> = {
+      type: 'shadowsocks',
+      tag: 'proxy',
+      server: host,
+      server_port: port,
+      method: method || 'aes-256-gcm',
+      password
+    };
+
+    if (queryStr) {
+      const params = new URLSearchParams(queryStr);
+      const rawPlugin = params.get('plugin');
+      if (rawPlugin) {
+        const semi = rawPlugin.indexOf(';');
+        const pluginName = (semi >= 0 ? rawPlugin.slice(0, semi) : rawPlugin).trim();
+        const pluginOpts = semi >= 0 ? rawPlugin.slice(semi + 1).trim() : '';
+        const mappedPlugin = pluginName === 'simple-obfs' || pluginName === 'obfs' ? 'obfs-local' : pluginName;
+        if (mappedPlugin === 'obfs-local' || mappedPlugin === 'v2ray-plugin') {
+          outbound.plugin = mappedPlugin;
+          if (pluginOpts) outbound.plugin_opts = pluginOpts;
+        }
+      }
+    }
+
+    return {
+      id: makeId('sub', idx, name),
+      code: geo.code,
+      country: geo.country,
+      city: name,
+      host,
+      port,
+      asn: `SS (${method})`,
+      ip: host,
+      lon: geo.lon,
+      lat: geo.lat,
+      ping: 40 + (idx % 5) * 10,
+      load: 24 + (idx % 5) * 8,
+      tags: geo.tags,
+      fav: false,
+      source: 'subscription',
+      protocolType: 'shadowsocks',
+      outbound
+    };
+  } catch {
+    return null;
+  }
+}
+
 function parseSingleUri(uri: string, idx: number): VpnNode | null {
   try {
     const trimmed = uri.trim();
-    if (trimmed.startsWith('vmess://')) {
+    if (trimmed.toLowerCase().startsWith('ss://')) {
+      return parseShadowsocksUri(trimmed, idx);
+    }
+
+    if (trimmed.toLowerCase().startsWith('vmess://')) {
       const b64 = trimmed.slice(8);
-      const cfg = JSON.parse(Buffer.from(b64, 'base64').toString('utf8')) as Record<string, string | number>;
+      const cfg = JSON.parse(decodeBase64Safe(b64)) as Record<string, string | number | boolean>;
       const name = String(cfg.ps || cfg.add || `VMess #${idx + 1}`);
-      const host = String(cfg.add || '');
+      const host = String(cfg.add || '').trim();
       const port = Number(cfg.port) || 443;
       if (!host) return null;
-      const geo = matchGeoFromLabel(name);
+      const geo = matchGeoFromLabel(`${name} ${host}`);
       const outbound: Record<string, unknown> = {
         type: 'vmess',
         tag: 'proxy',
@@ -145,16 +402,51 @@ function parseSingleUri(uri: string, idx: number): VpnNode | null {
         alter_id: Number(cfg.aid || 0),
         security: String(cfg.scy || 'auto')
       };
-      if (cfg.tls === 'tls') {
-        outbound.tls = { enabled: true, server_name: String(cfg.sni || cfg.host || host) };
+
+      const isTls = cfg.tls === 'tls' || cfg.tls === true;
+      if (isTls) {
+        const tlsObj: Record<string, unknown> = {
+          enabled: true,
+          server_name: String(cfg.sni || cfg.host || host)
+        };
+        if (cfg.allowInsecure === true || cfg.allowInsecure === 1 || cfg.allowInsecure === '1') {
+          tlsObj.insecure = true;
+        }
+        if (cfg.fp) {
+          tlsObj.utls = { enabled: true, fingerprint: String(cfg.fp) };
+        }
+        if (cfg.alpn) {
+          tlsObj.alpn = String(cfg.alpn).split(',').map((s) => s.trim()).filter(Boolean);
+        }
+        outbound.tls = tlsObj;
       }
-      if (cfg.net === 'ws') {
+
+      const net = String(cfg.net || 'tcp').toLowerCase();
+      if (net === 'ws') {
         outbound.transport = {
           type: 'ws',
           path: String(cfg.path || '/'),
-          headers: cfg.host ? { Host: String(cfg.host) } : undefined
+          ...(cfg.host ? { headers: { Host: String(cfg.host) } } : {})
+        };
+      } else if (net === 'grpc') {
+        outbound.transport = {
+          type: 'grpc',
+          service_name: String(cfg.path || cfg.serviceName || '')
+        };
+      } else if (net === 'h2' || net === 'http') {
+        outbound.transport = {
+          type: 'http',
+          ...(cfg.host ? { host: String(cfg.host).split(',').map((s) => s.trim()).filter(Boolean) } : {}),
+          path: String(cfg.path || '/')
+        };
+      } else if (net === 'httpupgrade') {
+        outbound.transport = {
+          type: 'httpupgrade',
+          path: String(cfg.path || '/'),
+          ...(cfg.host ? { host: String(cfg.host) } : {})
         };
       }
+
       return {
         id: makeId('sub', idx, name),
         code: geo.code,
@@ -178,19 +470,25 @@ function parseSingleUri(uri: string, idx: number): VpnNode | null {
 
     const url = new URL(trimmed);
     const scheme = url.protocol.replace(':', '').toLowerCase();
-    const name = decodeURIComponent(url.hash.replace(/^#/, '')) || `${scheme.toUpperCase()} · ${url.hostname}`;
-    const host = url.hostname;
+    const host = url.hostname.replace(/^\[|\]$/g, '');
     const port = Number(url.port) || 443;
+    const name = decodeURIComponent(url.hash.replace(/^#/, '')) || `${scheme.toUpperCase()} · ${host}`;
     const geo = matchGeoFromLabel(`${name} ${host}`);
 
     if (scheme === 'vless') {
-      const sni = url.searchParams.get('sni') || host;
-      const security = url.searchParams.get('security') || 'tls';
+      const sni = url.searchParams.get('sni') || url.searchParams.get('peer') || host;
+      const security = (url.searchParams.get('security') || 'tls').toLowerCase();
       const pbk = url.searchParams.get('pbk');
       const sid = url.searchParams.get('sid') || '';
-      const fp = url.searchParams.get('fp') || 'chrome';
+      const fp = url.searchParams.get('fp') || (security === 'reality' ? 'chrome' : '');
       const flow = url.searchParams.get('flow') || undefined;
-      const type = url.searchParams.get('type') || 'tcp';
+      const insecure =
+        url.searchParams.get('allowInsecure') === '1' ||
+        url.searchParams.get('insecure') === '1' ||
+        url.searchParams.get('insecure') === 'true';
+      const alpnParam = url.searchParams.get('alpn');
+      const packetEncoding = url.searchParams.get('packetEncoding') || undefined;
+      const transport = buildSingBoxTransportFromUrl(url);
 
       const outbound: Record<string, unknown> = {
         type: 'vless',
@@ -198,32 +496,31 @@ function parseSingleUri(uri: string, idx: number): VpnNode | null {
         server: host,
         server_port: port,
         uuid: decodeURIComponent(url.username),
-        ...(flow ? { flow } : {})
+        ...(flow && !transport ? { flow } : {}),
+        ...(packetEncoding ? { packet_encoding: packetEncoding } : {})
       };
 
       if (security === 'tls' || security === 'reality') {
         const tlsObj: Record<string, unknown> = {
           enabled: true,
           server_name: sni,
-          utls: { enabled: true, fingerprint: fp }
+          ...(insecure ? { insecure: true } : {}),
+          ...(alpnParam ? { alpn: alpnParam.split(',').map((s) => s.trim()).filter(Boolean) } : {})
         };
+        if (fp) {
+          tlsObj.utls = { enabled: true, fingerprint: fp };
+        }
         if (security === 'reality' && pbk) {
+          if (!tlsObj.utls) {
+            tlsObj.utls = { enabled: true, fingerprint: 'chrome' };
+          }
           tlsObj.reality = { enabled: true, public_key: pbk, short_id: sid };
         }
         outbound.tls = tlsObj;
       }
 
-      if (type === 'ws') {
-        outbound.transport = {
-          type: 'ws',
-          path: url.searchParams.get('path') || '/',
-          headers: url.searchParams.get('host') ? { Host: url.searchParams.get('host') } : undefined
-        };
-      } else if (type === 'grpc') {
-        outbound.transport = {
-          type: 'grpc',
-          service_name: url.searchParams.get('serviceName') || ''
-        };
+      if (transport) {
+        outbound.transport = transport;
       }
 
       return {
@@ -248,14 +545,39 @@ function parseSingleUri(uri: string, idx: number): VpnNode | null {
     }
 
     if (scheme === 'trojan') {
-      const sni = url.searchParams.get('sni') || host;
+      const sni = url.searchParams.get('sni') || url.searchParams.get('peer') || host;
+      const security = (url.searchParams.get('security') || 'tls').toLowerCase();
+      const pbk = url.searchParams.get('pbk');
+      const sid = url.searchParams.get('sid') || '';
+      const fp = url.searchParams.get('fp') || (security === 'reality' ? 'chrome' : '');
+      const insecure =
+        url.searchParams.get('allowInsecure') === '1' ||
+        url.searchParams.get('insecure') === '1' ||
+        url.searchParams.get('insecure') === 'true';
+      const alpnParam = url.searchParams.get('alpn');
+      const transport = buildSingBoxTransportFromUrl(url);
+
+      const tlsObj: Record<string, unknown> = {
+        enabled: true,
+        server_name: sni,
+        ...(insecure ? { insecure: true } : {}),
+        ...(alpnParam ? { alpn: alpnParam.split(',').map((s) => s.trim()).filter(Boolean) } : {})
+      };
+      if (fp) {
+        tlsObj.utls = { enabled: true, fingerprint: fp };
+      }
+      if (security === 'reality' && pbk) {
+        tlsObj.reality = { enabled: true, public_key: pbk, short_id: sid };
+      }
+
       const outbound: Record<string, unknown> = {
         type: 'trojan',
         tag: 'proxy',
         server: host,
         server_port: port,
         password: decodeURIComponent(url.username),
-        tls: { enabled: true, server_name: sni }
+        tls: tlsObj,
+        ...(transport ? { transport } : {})
       };
       return {
         id: makeId('sub', idx, name),
@@ -283,13 +605,19 @@ function parseSingleUri(uri: string, idx: number): VpnNode | null {
       const insecure = url.searchParams.get('insecure') === '1' || url.searchParams.get('insecure') === 'true';
       const obfsType = url.searchParams.get('obfs');
       const obfsPassword = url.searchParams.get('obfs-password') || url.searchParams.get('obfs_password');
+      const alpnParam = url.searchParams.get('alpn');
       const outbound: Record<string, unknown> = {
         type: 'hysteria2',
         tag: 'proxy',
         server: host,
         server_port: port,
         password: decodeURIComponent(url.username),
-        tls: { enabled: true, server_name: sni, insecure }
+        tls: {
+          enabled: true,
+          server_name: sni,
+          insecure,
+          ...(alpnParam ? { alpn: alpnParam.split(',').map((s) => s.trim()).filter(Boolean) } : {})
+        }
       };
       if (obfsType && obfsPassword) {
         outbound.obfs = { type: obfsType, password: decodeURIComponent(obfsPassword) };
@@ -315,45 +643,76 @@ function parseSingleUri(uri: string, idx: number): VpnNode | null {
       };
     }
 
-    if (scheme === 'ss') {
-      let method = 'aes-256-gcm';
-      let password = '';
-      if (url.password) {
-        method = decodeURIComponent(url.username);
-        password = decodeURIComponent(url.password);
-      } else {
-        const decodedCred = Buffer.from(decodeURIComponent(url.username), 'base64').toString('utf8');
-        const colon = decodedCred.indexOf(':');
-        if (colon > 0) {
-          method = decodedCred.slice(0, colon);
-          password = decodedCred.slice(colon + 1);
-        }
-      }
+    if (scheme === 'wireguard' || scheme === 'wg') {
+      const privateKey = decodeURIComponent(url.username || url.searchParams.get('privateKey') || '');
+      const publicKey = url.searchParams.get('publickey') || url.searchParams.get('publicKey') || '';
+      if (!privateKey || !publicKey) return null;
+      const addrRaw = url.searchParams.get('address') || '10.66.66.2/32';
+      const addresses = addrRaw.split(',').map((s) => s.trim()).filter(Boolean);
+      const reservedRaw = url.searchParams.get('reserved');
+      const reserved = reservedRaw
+        ? reservedRaw.split(',').map((n) => Number(n.trim())).filter((n) => Number.isInteger(n))
+        : undefined;
+      const wgPort = Number(url.port) || 51820;
+      const outbound = buildWireGuardEndpointSpec({
+        host,
+        port: wgPort,
+        addresses,
+        privateKey,
+        publicKey,
+        preSharedKey: url.searchParams.get('presharedkey') || url.searchParams.get('preSharedKey') || undefined,
+        reserved,
+        mtu: Number(url.searchParams.get('mtu')) || 1420
+      });
+      return {
+        id: makeId('wg', idx, name),
+        code: geo.code,
+        country: geo.country,
+        city: name,
+        host,
+        port: wgPort,
+        asn: 'WireGuard Endpoint',
+        ip: host,
+        lon: geo.lon,
+        lat: geo.lat,
+        ping: 42,
+        load: 18,
+        tags: Array.from(new Set([...geo.tags, 'privacy'])),
+        fav: false,
+        source: 'wireguard',
+        protocolType: 'wireguard',
+        outbound
+      };
+    }
+
+    if (scheme === 'socks5' || scheme === 'socks') {
+      const sockPort = Number(url.port) || 1080;
       const outbound: Record<string, unknown> = {
-        type: 'shadowsocks',
+        type: 'socks',
         tag: 'proxy',
         server: host,
-        server_port: port,
-        method,
-        password
+        server_port: sockPort,
+        version: '5'
       };
+      if (url.username) outbound.username = decodeURIComponent(url.username);
+      if (url.password) outbound.password = decodeURIComponent(url.password);
       return {
         id: makeId('sub', idx, name),
         code: geo.code,
         country: geo.country,
         city: name,
         host,
-        port,
-        asn: `SS (${method})`,
+        port: sockPort,
+        asn: 'SOCKS5 Proxy',
         ip: host,
         lon: geo.lon,
         lat: geo.lat,
-        ping: 40 + (idx % 5) * 10,
-        load: 24 + (idx % 5) * 8,
+        ping: 50,
+        load: 20,
         tags: geo.tags,
         fav: false,
         source: 'subscription',
-        protocolType: 'shadowsocks',
+        protocolType: 'socks',
         outbound
       };
     }
@@ -363,6 +722,41 @@ function parseSingleUri(uri: string, idx: number): VpnNode | null {
   return null;
 }
 
+function parseClashShadowsocksPlugin(p: Record<string, unknown>): { plugin?: string; plugin_opts?: string } {
+  const rawPlugin = String(p.plugin || '').toLowerCase();
+  const opts = (p['plugin-opts'] as Record<string, unknown> | undefined) || {};
+  if (!rawPlugin) return {};
+
+  if (rawPlugin === 'obfs' || rawPlugin === 'obfs-local' || rawPlugin === 'simple-obfs') {
+    const mode = String(opts.mode || 'tls');
+    const host = opts.host ? `;obfs-host=${String(opts.host)}` : '';
+    return { plugin: 'obfs-local', plugin_opts: `obfs=${mode}${host}` };
+  }
+  if (rawPlugin === 'v2ray-plugin') {
+    const parts: string[] = [];
+    if (String(opts.mode || 'websocket') === 'websocket') {
+      if (opts.tls) parts.push('tls');
+      if (opts.host) parts.push(`host=${String(opts.host)}`);
+      if (opts.path) parts.push(`path=${String(opts.path)}`);
+      if (opts.mux) parts.push('mux=4');
+    }
+    return { plugin: 'v2ray-plugin', ...(parts.length > 0 ? { plugin_opts: parts.join(';') } : {}) };
+  }
+  return {};
+}
+
+function parseMbps(val: unknown): number | undefined {
+  if (typeof val === 'number' && val > 0) return Math.round(val);
+  if (typeof val === 'string') {
+    const m = val.match(/(\d+(?:\.\d+)?)/);
+    if (m) {
+      const n = Math.round(Number(m[1]));
+      if (n > 0) return n;
+    }
+  }
+  return undefined;
+}
+
 function parseClashYaml(raw: string): VpnNode[] {
   const doc = yaml.load(raw) as { proxies?: Array<Record<string, unknown>> } | null;
   if (!doc || !Array.isArray(doc.proxies)) return [];
@@ -370,7 +764,7 @@ function parseClashYaml(raw: string): VpnNode[] {
   const nodes: VpnNode[] = [];
   doc.proxies.forEach((p, idx) => {
     const name = String(p.name || `Node #${idx + 1}`);
-    const host = String(p.server || '');
+    const host = String(p.server || '').trim().replace(/^\[|\]$/g, '');
     const port = Number(p.port) || 443;
     const type = String(p.type || '').toLowerCase();
     if (!host) return;
@@ -378,73 +772,127 @@ function parseClashYaml(raw: string): VpnNode[] {
     const geo = matchGeoFromLabel(`${name} ${host}`);
     let outbound: Record<string, unknown> | undefined;
     let protocolType: VpnNode['protocolType'] = 'shadowsocks';
+    let asnLabel = `Clash · ${type.toUpperCase()}`;
 
-    if (type === 'ss') {
+    if (type === 'ss' || type === 'shadowsocks') {
       protocolType = 'shadowsocks';
+      const pluginSpec = parseClashShadowsocksPlugin(p);
       outbound = {
         type: 'shadowsocks',
         tag: 'proxy',
         server: host,
         server_port: port,
         method: String(p.cipher || 'aes-256-gcm'),
-        password: String(p.password || '')
+        password: String(p.password || ''),
+        ...pluginSpec
       };
     } else if (type === 'trojan') {
       protocolType = 'trojan';
+      const tls = buildSingBoxTlsFromClash(p, host, true);
+      const transport = buildSingBoxTransportFromClash(p);
       outbound = {
         type: 'trojan',
         tag: 'proxy',
         server: host,
         server_port: port,
         password: String(p.password || ''),
-        tls: { enabled: true, server_name: String(p.sni || host), insecure: Boolean(p['skip-cert-verify']) }
+        ...(tls ? { tls } : {}),
+        ...(transport ? { transport } : {})
       };
     } else if (type === 'vless') {
       protocolType = 'vless';
+      const tls = buildSingBoxTlsFromClash(p, host, false);
+      const transport = buildSingBoxTransportFromClash(p);
+      const flow = typeof p.flow === 'string' && p.flow.trim() ? p.flow.trim() : undefined;
+      const packetEncoding =
+        typeof p['packet-encoding'] === 'string' && p['packet-encoding'].trim()
+          ? p['packet-encoding'].trim()
+          : undefined;
+      if (p['reality-opts']) {
+        asnLabel = 'Clash · VLESS Reality';
+      }
       outbound = {
         type: 'vless',
         tag: 'proxy',
         server: host,
         server_port: port,
         uuid: String(p.uuid || ''),
-        tls: p.tls ? { enabled: true, server_name: String(p.servername || host) } : undefined
+        ...(flow && !transport ? { flow } : {}),
+        ...(packetEncoding ? { packet_encoding: packetEncoding } : {}),
+        ...(tls ? { tls } : {}),
+        ...(transport ? { transport } : {})
       };
     } else if (type === 'vmess') {
       protocolType = 'vmess';
+      const tls = buildSingBoxTlsFromClash(p, host, false);
+      const transport = buildSingBoxTransportFromClash(p);
       outbound = {
         type: 'vmess',
         tag: 'proxy',
         server: host,
         server_port: port,
         uuid: String(p.uuid || ''),
-        alter_id: Number(p.alterId || 0),
+        alter_id: Number(p.alterId ?? p['alter-id'] ?? 0),
         security: String(p.cipher || 'auto'),
-        tls: p.tls ? { enabled: true, server_name: String(p.servername || host) } : undefined
+        ...(tls ? { tls } : {}),
+        ...(transport ? { transport } : {})
       };
-    } else if (type === 'hysteria2') {
+    } else if (type === 'hysteria2' || type === 'hy2') {
       protocolType = 'hysteria2';
+      const tls = buildSingBoxTlsFromClash(p, host, true);
+      const upMbps = parseMbps(p.up);
+      const downMbps = parseMbps(p.down);
       outbound = {
         type: 'hysteria2',
         tag: 'proxy',
         server: host,
         server_port: port,
-        password: String(p.password || ''),
-        tls: { enabled: true, server_name: String(p.sni || host), insecure: Boolean(p['skip-cert-verify']) }
+        password: String(p.password || p.auth || ''),
+        ...(upMbps ? { up_mbps: upMbps } : {}),
+        ...(downMbps ? { down_mbps: downMbps } : {}),
+        ...(tls ? { tls } : {})
       };
       if (p.obfs && p['obfs-password']) {
         outbound.obfs = { type: String(p.obfs), password: String(p['obfs-password']) };
       }
     } else if (type === 'wireguard') {
       protocolType = 'wireguard';
+      const addresses: string[] = [];
+      if (p.ip) {
+        const ipv4 = String(p.ip);
+        addresses.push(ipv4.includes('/') ? ipv4 : `${ipv4}/32`);
+      }
+      if (p.ipv6) {
+        const ipv6 = String(p.ipv6);
+        addresses.push(ipv6.includes('/') ? ipv6 : `${ipv6}/128`);
+      }
+      if (addresses.length === 0) addresses.push('10.66.66.2/32');
+
+      const reserved = Array.isArray(p.reserved)
+        ? p.reserved.map((n) => Number(n)).filter((n) => Number.isInteger(n))
+        : undefined;
+
       outbound = buildWireGuardEndpointSpec({
         host,
         port,
-        addresses: [String(p.ip || '10.66.66.2/32')],
+        addresses,
         privateKey: String(p['private-key'] || ''),
         publicKey: String(p['public-key'] || ''),
         preSharedKey: p['pre-shared-key'] ? String(p['pre-shared-key']) : undefined,
+        reserved,
         mtu: Number(p.mtu || 1420)
       });
+    } else if (type === 'socks5') {
+      protocolType = 'socks';
+      outbound = {
+        type: 'socks',
+        tag: 'proxy',
+        server: host,
+        server_port: port,
+        version: '5',
+        ...(p.username ? { username: String(p.username) } : {}),
+        ...(p.password ? { password: String(p.password) } : {})
+      };
     }
 
     if (outbound) {
@@ -455,7 +903,7 @@ function parseClashYaml(raw: string): VpnNode[] {
         city: name,
         host,
         port,
-        asn: `Clash · ${type.toUpperCase()}`,
+        asn: asnLabel,
         ip: host,
         lon: geo.lon,
         lat: geo.lat,
@@ -463,7 +911,7 @@ function parseClashYaml(raw: string): VpnNode[] {
         load: 20 + (idx % 5) * 9,
         tags: geo.tags,
         fav: false,
-        source: 'subscription',
+        source: type === 'wireguard' ? 'wireguard' : 'subscription',
         protocolType,
         outbound
       });
@@ -603,7 +1051,7 @@ export function parseSubscriptionContent(rawText: string, label?: string): VpnNo
   const lines = decoded.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
   const nodes: VpnNode[] = [];
   lines.forEach((line, idx) => {
-    if (/^(vless|vmess|trojan|ss|hysteria2|hy2):\/\//i.test(line)) {
+    if (/^(vless|vmess|trojan|ss|hysteria2|hy2|wireguard|wg|socks5|socks):\/\//i.test(line)) {
       const parsed = parseSingleUri(line, idx);
       if (parsed) nodes.push(parsed);
     }
@@ -616,7 +1064,7 @@ export async function fetchSubscriptionFromUrl(url: string): Promise<VpnNode[]> 
   const timeout = setTimeout(() => controller.abort(), 12000);
   try {
     const res = await fetch(url.trim(), {
-      headers: { 'User-Agent': 'clash-verge/v2.0.0 VEIL-VPN/1.1' },
+      headers: { 'User-Agent': 'clash-verge/v2.0.0 mihomo/1.19 VEIL-VPN/1.3' },
       signal: controller.signal
     });
     if (!res.ok) {

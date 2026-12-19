@@ -1,15 +1,17 @@
 import React from 'react';
-import { CoreCapabilities, LeakAuditItem, ProtocolMode, TakeoverMode, TunnelStatus, UpdateState, VpnNode } from '../types';
+import { CoreCapabilities, LeakAuditItem, RoutingMode, TakeoverMode, TunnelStatus, UpdateState, VpnNode } from '../types';
 
 interface DiagnosticsViewProps {
   status: TunnelStatus;
-  protocol: ProtocolMode;
+  routingMode: RoutingMode;
   takeoverMode: TakeoverMode;
   multiHop: boolean;
   activeNode: VpnNode | null;
   entryNode: VpnNode | null;
   effectivePing: number;
   activeIp: string;
+  mixedPort: number;
+  socksPort: number;
   capabilities: CoreCapabilities;
   auditItems: LeakAuditItem[];
   auditLoading: boolean;
@@ -24,13 +26,15 @@ interface DiagnosticsViewProps {
 
 export const DiagnosticsView: React.FC<DiagnosticsViewProps> = ({
   status,
-  protocol,
+  routingMode,
   takeoverMode,
   multiHop,
   activeNode,
   entryNode,
   effectivePing,
   activeIp,
+  mixedPort,
+  socksPort,
   capabilities,
   auditItems,
   auditLoading,
@@ -45,15 +49,15 @@ export const DiagnosticsView: React.FC<DiagnosticsViewProps> = ({
   const hops = [
     {
       step: 'HOP 01',
-      name: takeoverMode === 'tun' ? 'Win11 虚拟网卡 (Ethernet-Net0)' : 'Win11 本地混合代理端口 (127.0.0.1:7890)',
+      name: takeoverMode === 'tun' ? 'Win11 虚拟网卡 (Ethernet-Net0)' : `Win11 本地混合代理端口 (127.0.0.1:${mixedPort})`,
       meta: takeoverMode === 'tun' ? '172.24.88.1/30 · 内核态 L3 接管' : 'WinINet 注册表守护 · 崩溃自动还原',
       ping: '0.4 ms'
     },
     {
       step: 'HOP 02',
-      name: '本地接入网关 · 加密外壳封装',
-      meta: `协议模式: ${protocol.toUpperCase()}`,
-      ping: '5.1 ms'
+      name: 'sing-box 路由与协议封装引擎',
+      meta: `路由模式: ${routingMode.toUpperCase()} · 节点协议: ${(activeNode?.protocolType ?? 'none').toUpperCase()}`,
+      ping: '1.2 ms'
     }
   ];
 
@@ -128,7 +132,7 @@ export const DiagnosticsView: React.FC<DiagnosticsViewProps> = ({
             </button>
           </div>
           <div className="p-3 rounded-xl glass-well font-mono text-xs text-[var(--code-foreground)] overflow-x-auto whitespace-nowrap select-all">
-            $env:HTTPS_PROXY=&quot;http://127.0.0.1:7890&quot;; $env:HTTP_PROXY=&quot;http://127.0.0.1:7890&quot;; $env:ALL_PROXY=&quot;socks5://127.0.0.1:7891&quot;
+            $env:HTTPS_PROXY=&quot;http://127.0.0.1:{mixedPort}&quot;; $env:HTTP_PROXY=&quot;http://127.0.0.1:{mixedPort}&quot;; $env:ALL_PROXY=&quot;socks5://127.0.0.1:{socksPort}&quot;
           </div>
         </div>
       </section>

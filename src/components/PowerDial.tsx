@@ -1,5 +1,5 @@
 import React from 'react';
-import { CoreCapabilities, ProtocolMode, TakeoverMode, TunnelStatus, VpnNode } from '../types';
+import { CoreCapabilities, RoutingMode, TakeoverMode, TunnelStatus, VpnNode } from '../types';
 
 interface PowerDialProps {
   status: TunnelStatus;
@@ -7,18 +7,21 @@ interface PowerDialProps {
   uptimeSeconds: number;
   keyHash: string;
   keyRotateSeconds: number;
+  showSessionHash: boolean;
   activeNode: VpnNode | null;
   entryNode: VpnNode | null;
   entryCandidates: VpnNode[];
   effectivePing: number;
-  protocol: ProtocolMode;
+  routingMode: RoutingMode;
   takeoverMode: TakeoverMode;
   multiHop: boolean;
   blockedCount: number;
+  netShieldRuleCount: number;
+  mixedPort: number;
   capabilities: CoreCapabilities;
   lastError?: string;
   onToggleConnect: () => void;
-  onChangeProtocol: (p: ProtocolMode) => void;
+  onChangeRoutingMode: (m: RoutingMode) => void;
   onChangeTakeover: (m: TakeoverMode) => void;
   onToggleMultiHop: () => void;
   onChangeEntryNode: (id: string) => void;
@@ -28,10 +31,10 @@ interface PowerDialProps {
   onRelaunchAdmin: () => void;
 }
 
-const PROTO_META: Record<ProtocolMode, { badge: string; mtu: string }> = {
-  wireguard: { badge: 'WG · ChaCha20', mtu: 'MTU 1420' },
-  stealth: { badge: 'TLS-Stealth · 混淆', mtu: 'MTU 1380' },
-  openvpn: { badge: 'OpenVPN DCO · UDP', mtu: 'MTU 1400' }
+const ROUTING_META: Record<RoutingMode, { label: string; badge: string; hint: string }> = {
+  rule: { label: '智能分流', badge: 'RULE · 分流', hint: '国内直连 / 海外加密' },
+  global: { label: '全局代理', badge: 'GLOBAL · 全局', hint: '全流量走加密出口' },
+  direct: { label: '全局直连', badge: 'DIRECT · 直连', hint: '仅指定进程走代理' }
 };
 
 function fmtDuration(sec: number): string {
@@ -51,18 +54,21 @@ export const PowerDial: React.FC<PowerDialProps> = ({
   uptimeSeconds,
   keyHash,
   keyRotateSeconds,
+  showSessionHash,
   activeNode,
   entryNode,
   entryCandidates,
   effectivePing,
-  protocol,
+  routingMode,
   takeoverMode,
   multiHop,
   blockedCount,
+  netShieldRuleCount,
+  mixedPort,
   capabilities,
   lastError,
   onToggleConnect,
-  onChangeProtocol,
+  onChangeRoutingMode,
   onChangeTakeover,
   onToggleMultiHop,
   onChangeEntryNode,
@@ -84,13 +90,15 @@ export const PowerDial: React.FC<PowerDialProps> = ({
     `3/3 经本地代理实测远端 ${activeNode?.city ?? '节点'} 可达性...`
   ][Math.min(2, handshakeStep)];
 
+  const protoLabel = activeNode ? activeNode.protocolType.toUpperCase() : 'SING-BOX';
+
   return (
     <section className="lg:col-span-4 flex flex-col gap-3.5">
       {/* Machined Connection Core Card */}
       <div className="glass-surface spotlight-card rounded-2xl p-5 flex flex-col items-center text-center overflow-hidden">
         <div className="relative z-10 w-full flex items-center justify-between text-xs mb-2">
           <span className="font-mono px-2.5 py-0.5 rounded-lg glass-well text-[var(--muted-foreground)]">
-            {PROTO_META[protocol].badge}
+            {protoLabel} · {ROUTING_META[routingMode].badge}
           </span>
           <span className="font-mono tabular-nums text-[var(--muted-foreground)]">
             {status === 'connected' ? fmtDuration(uptimeSeconds) : '--:--:--'}
@@ -181,6 +189,8 @@ export const PowerDial: React.FC<PowerDialProps> = ({
                 ? '演示沙盒模式（未加密）'
                 : multiHop
                 ? '双重加密跳板运行中'
+                : routingMode === 'direct'
+                ? '直连网关运行中'
                 : '加密隧道已建立'
               : status === 'connecting'
               ? '正在建立并验证隧道...'
@@ -195,8 +205,8 @@ export const PowerDial: React.FC<PowerDialProps> = ({
                 : multiHop && entryNode
                 ? `流量经 ${entryNode.country} 入口中转至 ${activeNode.city}（远端实测可达）`
                 : takeoverMode === 'tun'
-                ? '虚拟网卡 (Ethernet-Net0) 已接管 · 远端实测可达'
-                : 'Win11 系统代理已接管（仅覆盖遵循系统代理的应用）'
+                ? `虚拟网卡 (Ethernet-Net0) 已接管 · ${ROUTING_META[routingMode].label}`
+                : `系统代理 127.0.0.1:${mixedPort} 已接管 · ${ROUTING_META[routingMode].label}`
               : status === 'connecting'
               ? stepText
               : '点击上方机械旋钮即可接管系统网络'}
@@ -227,14 +237,16 @@ export const PowerDial: React.FC<PowerDialProps> = ({
         </div>
 
         {/* Ephemeral Key Strip */}
-        <div className="relative z-10 w-full mt-3.5 px-3 py-2 rounded-xl glass-well flex items-center justify-between text-xs font-mono">
-          <span className="text-[var(--muted-foreground)]">
-            会话指纹 <span className="text-[var(--foreground)] font-medium">{keyHash}</span>
-          </span>
-          <span className="tabular-nums text-[var(--muted-foreground)]">
-            {status === 'connected' ? `轮换 ${fmtShort(keyRotateSeconds)}` : '待机中'}
-          </span>
-        </div>
+        {showSessionHash && (
+          <div className="relative z-10 w-full mt-3.5 px-3 py-2 rounded-xl glass-well flex items-center justify-between text-xs font-mono">
+            <span className="text-[var(--muted-foreground)]">
+              会话指纹 <span className="text-[var(--foreground)] font-medium">{keyHash}</span>
+            </span>
+            <span className="tabular-nums text-[var(--muted-foreground)]">
+              {status === 'connected' ? `轮换 ${fmtShort(keyRotateSeconds)}` : '待机中'}
+            </span>
+          </div>
+        )}
 
         {/* Active Node Summary */}
         <div className="relative z-10 w-full mt-3.5 pt-3.5 border-t border-[var(--card-border)] flex flex-col gap-2 text-left">
@@ -259,7 +271,7 @@ export const PowerDial: React.FC<PowerDialProps> = ({
                     {activeNode.country} · {activeNode.city}
                   </div>
                   <div className="text-[11.5px] font-mono tabular-nums text-[var(--muted-foreground)] truncate mt-0.5">
-                    {activeNode.host} · {effectivePing} ms
+                    {activeNode.host} · {effectivePing < 0 ? '超时' : `${effectivePing} ms`}
                   </div>
                 </div>
               </div>
@@ -273,13 +285,13 @@ export const PowerDial: React.FC<PowerDialProps> = ({
               onClick={onOpenImport}
               className="w-full p-3 rounded-xl glass-well text-[12.5px] text-[var(--muted-foreground)] hover:text-[var(--foreground)] transition text-center cursor-pointer"
             >
-              + 点击粘贴订阅链接、JSON 或 WireGuard 配置
+              + 点击粘贴订阅链接、Clash、JSON 或 WireGuard 配置
             </button>
           )}
         </div>
       </div>
 
-      {/* Takeover Mode, Protocol & Multi-Hop Card */}
+      {/* Takeover Mode, Routing Mode & Multi-Hop Card */}
       <div className="glass-surface spotlight-card rounded-2xl p-4 flex flex-col gap-3 flex-1">
         {/* Win11 Takeover Mode Switcher */}
         <div className="relative z-10 flex flex-col gap-1.5">
@@ -317,25 +329,25 @@ export const PowerDial: React.FC<PowerDialProps> = ({
           </div>
         </div>
 
-        {/* Protocol Switcher */}
+        {/* Genuine 3-Mode Routing Switcher */}
         <div className="relative z-10 flex flex-col gap-1.5">
           <div className="flex items-center justify-between text-[11px]">
-            <span className="font-semibold uppercase tracking-[0.08em] text-[var(--muted-foreground)]">隧道协议</span>
-            <span className="font-mono text-[11.5px] text-[var(--muted-foreground)]">{PROTO_META[protocol].mtu}</span>
+            <span className="font-semibold uppercase tracking-[0.08em] text-[var(--muted-foreground)]">路由分流模式</span>
+            <span className="font-mono text-[11.5px] text-[var(--muted-foreground)]">{ROUTING_META[routingMode].hint}</span>
           </div>
           <div className="grid grid-cols-3 p-1 rounded-xl glass-well gap-1">
-            {(['wireguard', 'stealth', 'openvpn'] as ProtocolMode[]).map((p) => (
+            {(['rule', 'global', 'direct'] as RoutingMode[]).map((m) => (
               <button
-                key={p}
+                key={m}
                 type="button"
-                onClick={() => onChangeProtocol(p)}
+                onClick={() => onChangeRoutingMode(m)}
                 className={`py-1.5 rounded-lg text-[12.5px] font-medium transition cursor-pointer ${
-                  protocol === p
+                  routingMode === m
                     ? 'glass-surface text-[var(--foreground)] font-semibold'
                     : 'text-[var(--muted-foreground)] hover:text-[var(--foreground)]'
                 }`}
               >
-                {p === 'wireguard' ? 'WireGuard' : p === 'stealth' ? 'Stealth 混淆' : 'OpenVPN'}
+                {ROUTING_META[m].label}
               </button>
             ))}
           </div>
@@ -383,15 +395,17 @@ export const PowerDial: React.FC<PowerDialProps> = ({
         {/* Micro-Telemetry */}
         <div className="relative z-10 mt-auto grid grid-cols-2 gap-2 text-xs">
           <div className="p-2.5 rounded-xl glass-well flex flex-col gap-1">
-            <span className="text-[11.5px] text-[var(--muted-foreground)]">已拦截追踪器</span>
-            <span className="font-mono tabular-nums text-[15px] font-semibold tracking-tight">{blockedCount.toLocaleString()}</span>
+            <span className="text-[11.5px] text-[var(--muted-foreground)]">NetShield 拦截规则</span>
+            <span className="font-mono tabular-nums text-[14px] font-semibold tracking-tight">
+              {netShieldRuleCount > 0 ? `${netShieldRuleCount} 域 · 阻断 ${blockedCount}` : '已关闭'}
+            </span>
           </div>
           <div className="p-2.5 rounded-xl glass-well flex flex-col gap-1">
             <span className="text-[11.5px] text-[var(--muted-foreground)]">链路实测与审计</span>
             <button
               type="button"
               onClick={onOpenDiagnostics}
-              className="text-left font-mono text-[15px] font-semibold tracking-tight hover:underline cursor-pointer"
+              className="text-left font-mono text-[14px] font-semibold tracking-tight hover:underline cursor-pointer"
               style={{ color: status === 'connected' && capabilities.engineMode === 'live' ? 'var(--success)' : 'var(--muted-foreground)' }}
             >
               {status === 'connected' && capabilities.engineMode === 'live' ? '远端可达 · 详情 →' : '查看自检 →'}

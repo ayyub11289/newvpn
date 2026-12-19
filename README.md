@@ -1,6 +1,20 @@
-# VEIL VPN — Windows 11 Desktop Client
+# VEIL VPN — Windows 11 Desktop Client (v1.3.0)
 
 A Windows 11 desktop VPN & proxy client featuring an optical frosted-glass interface, interactive 3D orthographic dot-matrix globe with camera fly-to, tactile hardware acoustics, system tray floating widget, and a pinned `sing-box 1.14.4` + `Wintun 0.14.1` core architecture.
+
+## Key Capabilities in v1.3.0
+
+- **3-Mode Intelligent Routing (`Rule / Global / Direct`)**:
+  - **智能分流 (`rule`)**: Splits mainland China domains & private LAN directly while routing international & AI developer domains through the active encrypted tunnel with split DoH DNS (`223.5.5.5` direct / `1.1.1.1` via proxy).
+  - **全局代理 (`global`)**: Routes all internet traffic & DoH DNS through the active tunnel while preserving optional LAN access and explicit bypass processes.
+  - **全局直连 (`direct`)**: Routes default traffic directly while allowing designated `proxy` split-tunnel executables to use the encrypted outbound.
+- **Full Subscription & Clash YAML Compatibility**:
+  - Supports Base64 subscriptions, Clash / Mihomo YAML (`VLESS Reality` with `reality-opts`, `flow`, `client-fingerprint`, `VMess` / `Trojan` over `ws` / `grpc` / `h2` / `httpupgrade`, `Hysteria2` with `salamander` obfs, `Shadowsocks` SIP002 & legacy Base64 + plugins, `WireGuard` `.conf` / URI / `reserved`, and `SOCKS5`).
+- **Encrypted Policy Persistence, Custom `.exe` Split Tunneling & Live Hot-Reload**:
+  - Persists subscriptions, nodes, routing mode, Security Shield toggles, Auto-Pilot rules, and custom `.exe` per-app split-tunnel rules in Windows DPAPI (`vault.enc`), synchronized in real time between the main console and tray popover.
+- **Authentic Speed Test, Open Wi-Fi Auto-Pilot & Sleep Self-Healing**:
+  - Bandwidth speed test streams real HTTPS traffic via the local proxy from `speed.cloudflare.com` (zero synthetic traffic inflation).
+  - Automatically initiates encrypted protection on unencrypted open Wi-Fi hotspots, selects lowest-latency nodes, and verifies/reconnects tunnels automatically upon Windows sleep wake-up (`system-resume`).
 
 ## Security & Architecture Scope
 

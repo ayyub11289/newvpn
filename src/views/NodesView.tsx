@@ -8,6 +8,7 @@ interface NodesViewProps {
   subscriptionCount: number;
   refreshingAllSubs: boolean;
   onSelectNode: (id: string) => void;
+  onSelectFastest: () => void;
   onToggleFav: (id: string) => void;
   onDeleteNode: (id: string) => void;
   onPingAll: () => void;
@@ -23,6 +24,7 @@ export const NodesView: React.FC<NodesViewProps> = ({
   subscriptionCount,
   refreshingAllSubs,
   onSelectNode,
+  onSelectFastest,
   onToggleFav,
   onDeleteNode,
   onPingAll,
@@ -81,6 +83,15 @@ export const NodesView: React.FC<NodesViewProps> = ({
                 className="px-3 py-1.5 rounded-xl glass-well text-xs font-medium hover:opacity-90 disabled:opacity-50 transition cursor-pointer"
               >
                 {refreshingAllSubs ? '同步订阅中...' : `刷新订阅 (${subscriptionCount})`}
+              </button>
+            )}
+            {nodes.length > 1 && (
+              <button
+                type="button"
+                onClick={onSelectFastest}
+                className="px-3 py-1.5 rounded-xl glass-well text-xs font-semibold text-[var(--success)] hover:opacity-90 transition cursor-pointer"
+              >
+                ⚡ 优选最快连接
               </button>
             )}
             <button

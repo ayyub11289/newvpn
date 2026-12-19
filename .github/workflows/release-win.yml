@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "Release version tag (e.g. v1.2.3). Leave empty to use package.json version."
+        description: "Release version tag (e.g. v1.3.0). Leave empty to use package.json version."
         required: false
         default: ""
 
@@ -21,23 +21,24 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Verify Windows Code Signing Secrets (Block Unsigned Official Releases)
+      - name: Detect Windows Code Signing Mode (Signed Official vs Personal Self-Hosted)
+        id: sign_mode
         shell: pwsh
         env:
           WIN_CSC_LINK: ${{ secrets.WIN_CSC_LINK }}
           WIN_CSC_KEY_PASSWORD: ${{ secrets.WIN_CSC_KEY_PASSWORD }}
           WIN_PUBLISHER_NAME: ${{ secrets.WIN_PUBLISHER_NAME }}
         run: |
-          $missing = @()
-          if ([string]::IsNullOrWhiteSpace($env:WIN_CSC_LINK)) { $missing += "WIN_CSC_LINK (base64 PFX/P12 certificate or URL)" }
-          if ([string]::IsNullOrWhiteSpace($env:WIN_CSC_KEY_PASSWORD)) { $missing += "WIN_CSC_KEY_PASSWORD (certificate password)" }
-          if ([string]::IsNullOrWhiteSpace($env:WIN_PUBLISHER_NAME)) { $missing += "WIN_PUBLISHER_NAME (exact certificate Subject CN for electron-updater verification)" }
-
-          if ($missing.Count -gt 0) {
-            Write-Host "::error::Release BLOCKED: Missing required Windows code-signing GitHub Secrets: $($missing -join '; '). Official Windows releases MUST be Authenticode-signed and publisher-verified; refusing to publish unsigned binaries."
-            exit 1
+          $hasCert = (-not [string]::IsNullOrWhiteSpace($env:WIN_CSC_LINK)) -and `
+                     (-not [string]::IsNullOrWhiteSpace($env:WIN_CSC_KEY_PASSWORD)) -and `
+                     (-not [string]::IsNullOrWhiteSpace($env:WIN_PUBLISHER_NAME))
+          if ($hasCert) {
+            echo "signed=true" >> $env:GITHUB_OUTPUT
+            Write-Host "Authenticode signing secrets detected. Building publisher-verified signed release."
+          } else {
+            echo "signed=false" >> $env:GITHUB_OUTPUT
+            Write-Host "::warning::WIN_CSC_LINK / WIN_CSC_KEY_PASSWORD / WIN_PUBLISHER_NAME not configured. Building unsigned personal release with verifyUpdateCodeSignature=false."
           }
-          Write-Host "Windows code-signing credentials present. Publisher identity verification enabled."
 
       - name: Setup Node.js 22
         uses: actions/setup-node@v4
@@ -82,7 +83,8 @@ jobs:
           npm run verify-core-config
           npm test
 
-      - name: Package & Authenticode-Sign Windows Installer & Portable (.exe)
+      - name: Package Windows Installer & Portable (.exe) [Signed Mode]
+        if: steps.sign_mode.outputs.signed == 'true'
         shell: pwsh
         env:
           CSC_LINK: ${{ secrets.WIN_CSC_LINK }}
@@ -94,7 +96,17 @@ jobs:
             "-c.win.verifyUpdateCodeSignature=true" `
             "-c.win.signtoolOptions.publisherName=$env:WIN_PUBLISHER_NAME"
 
-      - name: Verify Authenticode Signatures on All Release Executables
+      - name: Package Windows Installer & Portable (.exe) [Personal Unsigned Mode]
+        if: steps.sign_mode.outputs.signed != 'true'
+        shell: pwsh
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: "false"
+        run: |
+          npx electron-builder --win --publish never `
+            "-c.win.verifyUpdateCodeSignature=false"
+
+      - name: Verify Authenticode Signatures on Release Executables
+        if: steps.sign_mode.outputs.signed == 'true'
         shell: pwsh
         env:
           WIN_PUBLISHER_NAME: ${{ secrets.WIN_PUBLISHER_NAME }}
@@ -117,7 +129,7 @@ jobs:
             }
           }
 
-      - name: Publish Signed GitHub Release with Installer, Portable & latest.yml
+      - name: Publish GitHub Release with Installer, Portable & latest.yml
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

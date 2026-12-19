@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { DEFAULT_AUTOPILOT, DEFAULT_SECURITY, DEFAULT_SPLIT_APPS } from '../data/worldBitmap';
-import { TelemetrySnapshot, VaultState, VpnNode } from '../types';
+import { RoutingMode, TelemetrySnapshot, VaultState, VpnNode } from '../types';
 import { soundEngine } from '../audio/soundEngine';
 
 function fmtDuration(sec: number): string {
@@ -18,7 +18,11 @@ export const TrayPopoverView: React.FC = () => {
     entryNodeId: null,
     multiHop: false,
     protocol: 'wireguard',
+    routingMode: 'rule',
     takeoverMode: 'system-proxy',
+    security: DEFAULT_SECURITY,
+    autopilot: DEFAULT_AUTOPILOT,
+    splitApps: DEFAULT_SPLIT_APPS,
     encryptedAtRest: true
   });
 
@@ -31,9 +35,13 @@ export const TrayPopoverView: React.FC = () => {
     totalGB: 0,
     uptimeSeconds: 0,
     blockedCount: 0,
-    activeIp: '114.88.204.17',
+    netShieldRuleCount: 0,
+    activeIp: '检测中...',
     activePing: 0,
     activeNodeId: '',
+    mixedPort: 7890,
+    socksPort: 7891,
+    speedTesting: false,
     wifiSsid: null,
     wifiOpen: false,
     killSwitchTripped: false
@@ -63,17 +71,19 @@ export const TrayPopoverView: React.FC = () => {
     return allNodes.find((n) => n.id === vault.entryNodeId) || allNodes[0];
   }, [allNodes, vault.entryNodeId]);
 
-  const connectNode = (target: VpnNode) => {
-    void window.veilAPI?.updateVault({ activeNodeId: target.id });
+  const connectNode = (target: VpnNode, overrideMode?: RoutingMode) => {
+    const rm = overrideMode ?? vault.routingMode ?? 'rule';
+    void window.veilAPI?.updateVault({ activeNodeId: target.id, routingMode: rm });
     void window.veilAPI?.connect({
       node: target,
       entryNode: entryNode || undefined,
       multiHop: vault.multiHop,
       protocol: vault.protocol,
+      routingMode: rm,
       takeoverMode: vault.takeoverMode,
-      security: DEFAULT_SECURITY,
-      autopilot: DEFAULT_AUTOPILOT,
-      splitApps: DEFAULT_SPLIT_APPS
+      security: vault.security?.length ? vault.security : DEFAULT_SECURITY,
+      autopilot: vault.autopilot?.length ? vault.autopilot : DEFAULT_AUTOPILOT,
+      splitApps: vault.splitApps?.length ? vault.splitApps : DEFAULT_SPLIT_APPS
     });
   };
 
@@ -88,6 +98,15 @@ export const TrayPopoverView: React.FC = () => {
     } else {
       soundEngine.playStep(0);
       connectNode(activeNode);
+    }
+  };
+
+  const handleSwitchRoutingMode = (mode: RoutingMode) => {
+    soundEngine.playTick(920);
+    setVault((prev) => ({ ...prev, routingMode: mode }));
+    void window.veilAPI?.updateVault({ routingMode: mode });
+    if (snap.status === 'connected' && activeNode) {
+      connectNode(activeNode, mode);
     }
   };
 
@@ -106,12 +125,12 @@ export const TrayPopoverView: React.FC = () => {
         }}
       />
 
-      <div className="glass-surface rounded-2xl p-4 flex flex-col gap-3 flex-1 relative z-10">
+      <div className="glass-surface rounded-2xl p-4 flex flex-col gap-2.5 flex-1 relative z-10">
         <div className="flex items-center justify-between text-xs">
           <div className="flex items-center gap-2">
             <span className="font-semibold tracking-tight">VEIL VPN</span>
             <span className="font-mono px-1.5 py-0.5 rounded glass-well text-[var(--muted-foreground)]">
-              LIVE
+              :{snap.mixedPort}
             </span>
           </div>
           <span className="font-mono tabular-nums text-[var(--muted-foreground)]">
@@ -132,11 +151,11 @@ export const TrayPopoverView: React.FC = () => {
           </div>
         )}
 
-        <div className="flex items-center gap-3.5 py-1">
+        <div className="flex items-center gap-3.5 py-0.5">
           <button
             type="button"
             onClick={handleToggle}
-            className="power-dome w-16 h-16 rounded-2xl flex items-center justify-center shrink-0 hover:scale-[1.04] active:scale-[0.97] transition cursor-pointer"
+            className="power-dome w-15 h-15 rounded-2xl flex items-center justify-center shrink-0 hover:scale-[1.04] active:scale-[0.97] transition cursor-pointer"
           >
             <svg
               className="w-7 h-7"
@@ -180,16 +199,38 @@ export const TrayPopoverView: React.FC = () => {
           </div>
         </div>
 
+        {/* Quick Routing Mode Bar in Tray */}
+        <div className="grid grid-cols-3 p-1 rounded-xl glass-well gap-1 text-[11.5px]">
+          {([
+            { id: 'rule', label: '智能分流' },
+            { id: 'global', label: '全局代理' },
+            { id: 'direct', label: '全局直连' }
+          ] as Array<{ id: RoutingMode; label: string }>).map((m) => (
+            <button
+              key={m.id}
+              type="button"
+              onClick={() => handleSwitchRoutingMode(m.id)}
+              className={`py-1 rounded-lg font-medium transition cursor-pointer ${
+                (vault.routingMode || 'rule') === m.id
+                  ? 'glass-surface text-[var(--foreground)] font-semibold'
+                  : 'text-[var(--muted-foreground)] hover:text-[var(--foreground)]'
+              }`}
+            >
+              {m.label}
+            </button>
+          ))}
+        </div>
+
         <div className="grid grid-cols-2 gap-2 text-xs">
-          <div className="glass-well rounded-xl p-2.5">
-            <div className="text-[11.5px] text-[var(--muted-foreground)]">实时下行</div>
-            <div className="font-mono tabular-nums text-[15px] font-semibold tracking-tight mt-0.5">
+          <div className="glass-well rounded-xl p-2">
+            <div className="text-[11px] text-[var(--muted-foreground)]">实时下行</div>
+            <div className="font-mono tabular-nums text-[14.5px] font-semibold tracking-tight mt-0.5">
               {snap.downMBps.toFixed(1)} <span className="text-[11px] font-medium text-[var(--muted-foreground)]">MB/s</span>
             </div>
           </div>
-          <div className="glass-well rounded-xl p-2.5">
-            <div className="text-[11.5px] text-[var(--muted-foreground)]">实时上行</div>
-            <div className="font-mono tabular-nums text-[15px] font-semibold tracking-tight mt-0.5">
+          <div className="glass-well rounded-xl p-2">
+            <div className="text-[11px] text-[var(--muted-foreground)]">实时上行</div>
+            <div className="font-mono tabular-nums text-[14.5px] font-semibold tracking-tight mt-0.5">
               {snap.upMBps.toFixed(1)} <span className="text-[11px] font-medium text-[var(--muted-foreground)]">MB/s</span>
             </div>
           </div>
@@ -201,7 +242,7 @@ export const TrayPopoverView: React.FC = () => {
             <button
               type="button"
               onClick={() => window.veilAPI?.windowControl('show-main')}
-              className="p-2.5 rounded-xl glass-well text-xs text-[var(--link)] hover:underline text-center cursor-pointer"
+              className="p-2 rounded-xl glass-well text-xs text-[var(--link)] hover:underline text-center cursor-pointer"
             >
               + 打开主界面导入节点
             </button>
@@ -215,14 +256,14 @@ export const TrayPopoverView: React.FC = () => {
                     soundEngine.playTick(960);
                     connectNode(n);
                   }}
-                  className={`px-2.5 py-2 rounded-xl text-xs font-medium text-left transition cursor-pointer flex items-center justify-between ${
+                  className={`px-2.5 py-1.5 rounded-xl text-xs font-medium text-left transition cursor-pointer flex items-center justify-between ${
                     activeNode && n.id === activeNode.id
                       ? 'glass-surface font-semibold'
                       : 'glass-well text-[var(--muted-foreground)] hover:text-[var(--foreground)]'
                   }`}
                 >
                   <span className="truncate">{n.code} {n.city.split(' ')[0]}</span>
-                  <span className="font-mono opacity-75">{n.ping}ms</span>
+                  <span className="font-mono opacity-75">{n.ping < 0 ? '超时' : `${n.ping}ms`}</span>
                 </button>
               ))}
             </div>
@@ -232,7 +273,7 @@ export const TrayPopoverView: React.FC = () => {
         <button
           type="button"
           onClick={() => window.veilAPI?.windowControl('show-main')}
-          className="mt-auto w-full py-2 rounded-xl glass-well text-xs font-medium text-[var(--foreground)] hover:opacity-90 transition cursor-pointer"
+          className="mt-auto w-full py-1.5 rounded-xl glass-well text-xs font-medium text-[var(--foreground)] hover:opacity-90 transition cursor-pointer"
         >
           展开 VEIL 完整控制台 ↗
         </button>

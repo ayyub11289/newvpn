@@ -3,10 +3,19 @@ import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
 import { ConnectRequest, CoreCapabilities, TelemetrySnapshot, TunnelStatus } from '../types';
-import { buildSingBoxConfig, CLASH_API_PORT, MIXED_PROXY_PORT, RuntimePorts, SOCKS_PROXY_PORT } from './configBuilder';
+import {
+  buildSingBoxConfig,
+  CLASH_API_PORT,
+  MIXED_PROXY_PORT,
+  NETSHIELD_BLOCKED_DOMAINS,
+  RuntimePorts,
+  SOCKS_PROXY_PORT
+} from './configBuilder';
 import {
   measureTcpPing,
+  probeDirectPublicIp,
   RemoteReachabilityResult,
+  runProxyThroughputStream,
   verifyRemoteReachabilityViaProxy
 } from './leakAuditor';
 import { redactSecrets } from './secretRedactor';
@@ -132,11 +141,15 @@ export class SingBoxManager {
   private handshakeStep = 0;
   private engineMode: 'live' | 'demo' = 'live';
   private activeNodeId = '';
-  private activeIp = '114.88.204.17';
+  private directIp = '本地直连';
+  private activeIp = '本地直连';
   private activePing = 0;
   private uptimeSeconds = 0;
   private totalGB = 0;
-  private blockedCount = 1428;
+  private blockedCount = 0;
+  private netShieldEnabled = true;
+  private seenRejectedConnIds = new Set<string>();
+  private speedTesting = false;
   private burstTicks = 0;
   private wifiSsid: string | null = null;
   private wifiOpen = false;
@@ -205,9 +218,13 @@ export class SingBoxManager {
       totalGB: this.totalGB,
       uptimeSeconds: this.uptimeSeconds,
       blockedCount: this.blockedCount,
-      activeIp: this.status === 'connected' ? this.activeIp : '114.88.204.17',
+      netShieldRuleCount: this.netShieldEnabled ? NETSHIELD_BLOCKED_DOMAINS.length : 0,
+      activeIp: this.status === 'connected' ? this.activeIp : this.directIp,
       activePing: this.activePing,
       activeNodeId: this.activeNodeId,
+      mixedPort: this.activePorts.mixedPort,
+      socksPort: this.activePorts.socksPort,
+      speedTesting: this.speedTesting,
       wifiSsid: this.wifiSsid,
       wifiOpen: this.wifiOpen,
       killSwitchTripped: this.killSwitchTripped,
@@ -238,12 +255,35 @@ export class SingBoxManager {
     }
     if (!this.deps.disableTelemetryLoop) {
       this.startTelemetryLoop();
+      void this.refreshDirectPublicIp();
     }
     return recoverRes;
   }
 
+  private async refreshDirectPublicIp(): Promise<void> {
+    const ip = await probeDirectPublicIp();
+    if (ip) {
+      this.directIp = ip;
+      if (this.status !== 'connected') {
+        this.emit(0, 0);
+      }
+    }
+  }
+
   triggerBurst(): void {
-    this.burstTicks = 8;
+    if (this.status !== 'connected') return;
+    if (this.engineMode === 'demo') {
+      this.burstTicks = 6;
+      return;
+    }
+    if (this.speedTesting) return;
+    this.speedTesting = true;
+    this.emit(0, 0);
+    const sig = this.connectAbort?.signal;
+    void runProxyThroughputStream(this.activePorts.mixedPort, 16_000_000, 6000, sig).finally(() => {
+      this.speedTesting = false;
+      this.emit(0, 0);
+    });
   }
 
   private emit(downMBps = 0, upMBps = 0): void {
@@ -311,12 +351,14 @@ export class SingBoxManager {
     this.cleanupLegacyTempConfigs();
 
     this.killSwitchEnabled = req.security.find((s) => s.id === 'killswitch')?.enabled ?? true;
+    this.netShieldEnabled = req.security.find((s) => s.id === 'netshield')?.enabled ?? true;
     this.killSwitchTripped = false;
     this.lastError = undefined;
     this.activeNodeId = req.node.id;
     this.activeIp = req.node.ip || req.node.host;
     this.activePing = req.node.ping;
     this.prevTrafficBytes = { down: 0, up: 0 };
+    this.seenRejectedConnIds.clear();
 
     // Demo mode MUST be explicitly requested on a demo node; real nodes NEVER silently fall back to demo
     const isExplicitDemo = req.explicitDemo === true && req.node.source === 'demo';
@@ -496,7 +538,10 @@ export class SingBoxManager {
     // Step 2b: Verify REAL remote reachability through the active proxy BEFORE enabling proxy / reporting "已保护"
     this.handshakeStep = 2;
     this.emit(0, 0);
-    const probeFn = this.deps.verifyRemoteReachability ?? ((p, sig) => verifyRemoteReachabilityViaProxy(p, sig, 5500));
+    const isDirectRouting = req.routingMode === 'direct';
+    const probeFn =
+      this.deps.verifyRemoteReachability ??
+      ((p, sig) => verifyRemoteReachabilityViaProxy(p, sig, 5500, isDirectRouting));
     const remoteRes = await probeFn(this.activePorts.mixedPort, abortController.signal);
     if (!isCurrent()) {
       await this.killChildProcess(child);
@@ -565,11 +610,15 @@ export class SingBoxManager {
     this.cleanupLegacyTempConfigs();
     const restoreRes = await this.proxyGuard.disableSystemProxy();
     this.status = 'disconnected';
+    this.speedTesting = false;
     this.killSwitchTripped = false;
     this.lastError = restoreRes.ok
       ? undefined
       : `断开连接后恢复原系统代理失败 (${restoreRes.error ?? '未知错误'})，请手动检查 Windows 代理设置。`;
     this.emit(0, 0);
+    if (!this.deps.disableTelemetryLoop) {
+      void this.refreshDirectPublicIp();
+    }
     return restoreRes;
   }
 
@@ -610,7 +659,25 @@ export class SingBoxManager {
       });
       clearTimeout(timeout);
       if (!res.ok) return null;
-      const data = (await res.json()) as { downloadTotal?: number; uploadTotal?: number };
+      const data = (await res.json()) as {
+        downloadTotal?: number;
+        uploadTotal?: number;
+        connections?: Array<{ id?: string; chains?: string[]; rule?: string }>;
+      };
+      if (Array.isArray(data.connections)) {
+        for (const conn of data.connections) {
+          const isRejected =
+            (Array.isArray(conn.chains) && conn.chains.some((c) => /reject|block/i.test(c))) ||
+            (typeof conn.rule === 'string' && /reject/i.test(conn.rule));
+          if (isRejected && conn.id && !this.seenRejectedConnIds.has(conn.id)) {
+            this.seenRejectedConnIds.add(conn.id);
+            this.blockedCount++;
+          }
+        }
+        if (this.seenRejectedConnIds.size > 4000) {
+          this.seenRejectedConnIds.clear();
+        }
+      }
       const curDown = data.downloadTotal || 0;
       const curUp = data.uploadTotal || 0;
       const deltaDown = this.prevTrafficBytes.down > 0 ? Math.max(0, curDown - this.prevTrafficBytes.down) : 0;
@@ -645,11 +712,6 @@ export class SingBoxManager {
             down = live.down;
             up = live.up;
           }
-          if (this.burstTicks > 0) {
-            this.burstTicks--;
-            down += 18 + Math.random() * 24;
-            up += 4 + Math.random() * 6;
-          }
         } else {
           const burst = this.burstTicks > 0 ? 42 + Math.random() * 26 : 0;
           if (this.burstTicks > 0) this.burstTicks--;
@@ -657,7 +719,6 @@ export class SingBoxManager {
           up = Number((1.1 + Math.random() * 3.8 + burst * 0.22).toFixed(1));
         }
         this.totalGB = Number((this.totalGB + (down + up) / 1024).toFixed(3));
-        if (Math.random() > 0.72) this.blockedCount += Math.floor(1 + Math.random() * 3);
       }
 
       this.emit(down, up);

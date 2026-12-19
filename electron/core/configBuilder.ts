@@ -1,8 +1,87 @@
-import { ConnectRequest, VpnNode } from '../types';
+import { ConnectRequest, RoutingMode, VpnNode } from '../types';
 
 export const MIXED_PROXY_PORT = 7890;
 export const SOCKS_PROXY_PORT = 7891;
 export const CLASH_API_PORT = 19090;
+
+export const NETSHIELD_BLOCKED_DOMAINS: string[] = [
+  'doubleclick.net',
+  'googlesyndication.com',
+  'googleadservices.com',
+  'adservice.google.com',
+  'google-analytics.com',
+  'analytics.tiktok.com',
+  'ads.tiktok.com',
+  'telemetry.microsoft.com',
+  'vortex.data.microsoft.com',
+  'criteo.com',
+  'taboola.com',
+  'outbrain.com',
+  'scorecardresearch.com',
+  'quantserve.com',
+  'adnxs.com',
+  'rubiconproject.com',
+  'pubmatic.com',
+  'openx.net',
+  'advertising.com',
+  'appsflyer.com',
+  'adjust.com',
+  'hm.baidu.com',
+  'pos.baidu.com',
+  'cpro.baidu.com',
+  'tanx.com',
+  'miaozhen.com'
+];
+
+export const AI_PROXY_DOMAINS: string[] = [
+  'openai.com',
+  'chatgpt.com',
+  'oaistatic.com',
+  'oaiusercontent.com',
+  'anthropic.com',
+  'claude.ai',
+  'github.com',
+  'githubusercontent.com',
+  'googleapis.com',
+  'gemini.google.com',
+  'huggingface.co'
+];
+
+export const CN_DIRECT_DOMAINS: string[] = [
+  'cn',
+  'gov.cn',
+  'edu.cn',
+  'icbc.com.cn',
+  'ccb.com',
+  'cmbchina.com',
+  'abchina.com',
+  'boc.cn',
+  'alipay.com',
+  'tenpay.com',
+  'weixin.qq.com',
+  'qq.com',
+  'wechat.com',
+  '12306.cn',
+  'taobao.com',
+  'tmall.com',
+  'jd.com',
+  'pinduoduo.com',
+  'baidu.com',
+  'bilibili.com',
+  'douyin.com',
+  '163.com',
+  '126.com',
+  'weibo.com',
+  'zhihu.com',
+  'meituan.com',
+  'dianping.com',
+  'aliyun.com',
+  'aliyuncs.com',
+  'myqcloud.com',
+  'feishu.cn',
+  'dingtalk.com',
+  'wps.cn'
+];
 
 /**
  * Normalizes legacy WireGuard outbound specs (e.g. from older saved vaults)
@@ -12,7 +91,6 @@ function normalizeWireGuardEndpoint(spec: Record<string, unknown>, tag: string):
   if (Array.isArray(spec.peers)) {
     return { ...spec, type: 'wireguard', tag };
   }
-  // Migrate legacy fields: server/server_port/local_address/peer_public_key
   const localAddr = Array.isArray(spec.local_address)
     ? spec.local_address
     : [String(spec.local_address || '10.66.66.2/32')];
@@ -63,28 +141,28 @@ function addNodeToConfig(
   }
 }
 
-/**
- * Compiles UI tunnel state into a strictly valid sing-box 1.14+ JSON configuration:
- * - No removed `block` / `dns` outbounds (uses Route Rule Actions: sniff, hijack-dns, reject)
- * - New typed DNS server schema (`type: "https"`, `server`, `server_port`, `path`)
- * - TUN `address: [...]` array instead of removed `inet4_address`
- * - WireGuard placed in top-level `endpoints` instead of removed `wireguard` outbound
- */
 export interface RuntimePorts {
   mixedPort: number;
   socksPort: number;
   clashApiPort: number;
 }
 
+/**
+ * Compiles UI tunnel state into a strictly valid sing-box 1.14+ JSON configuration:
+ * - Supports 3 genuine routing modes: 'rule' (smart split), 'global' (all via proxy), 'direct' (all direct)
+ * - Uses sing-box 1.14 Route Rule Actions (sniff, hijack-dns, reject)
+ * - Typed HTTPS DoH DNS servers and top-level `endpoints` for WireGuard
+ */
 export function buildSingBoxConfig(
   req: ConnectRequest,
   ports: RuntimePorts = { mixedPort: MIXED_PROXY_PORT, socksPort: SOCKS_PROXY_PORT, clashApiPort: CLASH_API_PORT }
 ): Record<string, unknown> {
+  const routingMode: RoutingMode = req.routingMode ?? 'rule';
   const killSwitch = req.security.find((s) => s.id === 'killswitch')?.enabled ?? true;
   const netShield = req.security.find((s) => s.id === 'netshield')?.enabled ?? true;
   const lanBypass = req.security.find((s) => s.id === 'lan')?.enabled ?? true;
-  const cnDirect = req.autopilot.find((r) => r.id === 'cn-direct')?.enabled ?? true;
-  const aiRoute = req.autopilot.find((r) => r.id === 'ai-route')?.enabled ?? true;
+  const cnDirect = (req.autopilot.find((r) => r.id === 'cn-direct')?.enabled ?? true) && routingMode === 'rule';
+  const aiRoute = (req.autopilot.find((r) => r.id === 'ai-route')?.enabled ?? true) && routingMode === 'rule';
 
   const inbounds: Array<Record<string, unknown>> = [
     {
@@ -132,7 +210,6 @@ export function buildSingBoxConfig(
 
   outbounds.push({ type: 'direct', tag: 'direct' });
 
-  // sing-box 1.11–1.14 Route Rule Actions
   const routeRules: Array<Record<string, unknown>> = [
     { action: 'sniff' },
     { protocol: 'dns', action: 'hijack-dns' }
@@ -144,40 +221,45 @@ export function buildSingBoxConfig(
 
   if (netShield) {
     routeRules.push({
-      domain_suffix: [
-        'doubleclick.net',
-        'googlesyndication.com',
-        'adservice.google.com',
-        'analytics.tiktok.com',
-        'telemetry.microsoft.com'
-      ],
+      domain_suffix: NETSHIELD_BLOCKED_DOMAINS,
       action: 'reject'
-    });
-  }
-
-  if (aiRoute) {
-    routeRules.push({
-      domain_suffix: ['openai.com', 'anthropic.com', 'claude.ai', 'github.com', 'googleapis.com', 'chatgpt.com'],
-      outbound: 'proxy'
-    });
-  }
-
-  if (cnDirect) {
-    routeRules.push({
-      domain_suffix: ['gov.cn', 'icbc.com.cn', 'cmbchina.com', 'alipay.com', 'weixin.qq.com', 'qq.com', '12306.cn'],
-      outbound: 'direct'
     });
   }
 
   const bypassProcs = req.splitApps.filter((a) => a.mode === 'bypass').flatMap((a) => a.executables);
   const proxyProcs = req.splitApps.filter((a) => a.mode === 'proxy').flatMap((a) => a.executables);
 
-  if (bypassProcs.length > 0) {
-    routeRules.push({ process_name: bypassProcs, outbound: 'direct' });
+  if (routingMode === 'rule') {
+    if (aiRoute) {
+      routeRules.push({
+        domain_suffix: AI_PROXY_DOMAINS,
+        outbound: 'proxy'
+      });
+    }
+    if (cnDirect) {
+      routeRules.push({
+        domain_suffix: CN_DIRECT_DOMAINS,
+        outbound: 'direct'
+      });
+    }
+    if (bypassProcs.length > 0) {
+      routeRules.push({ process_name: bypassProcs, outbound: 'direct' });
+    }
+    if (proxyProcs.length > 0) {
+      routeRules.push({ process_name: proxyProcs, outbound: 'proxy' });
+    }
+  } else if (routingMode === 'global') {
+    if (bypassProcs.length > 0) {
+      routeRules.push({ process_name: bypassProcs, outbound: 'direct' });
+    }
+  } else if (routingMode === 'direct') {
+    if (proxyProcs.length > 0) {
+      routeRules.push({ process_name: proxyProcs, outbound: 'proxy' });
+    }
   }
-  if (proxyProcs.length > 0) {
-    routeRules.push({ process_name: proxyProcs, outbound: 'proxy' });
-  }
+
+  const finalOutbound = routingMode === 'direct' ? 'direct' : 'proxy';
+  const finalDns = routingMode === 'direct' ? 'dns-direct' : 'dns-remote';
 
   const config: Record<string, unknown> = {
     log: { level: 'warn', timestamp: true },
@@ -199,17 +281,15 @@ export function buildSingBoxConfig(
           path: '/dns-query'
         }
       ],
-      rules: cnDirect
-        ? [{ domain_suffix: ['cn', 'qq.com', 'alipay.com'], server: 'dns-direct' }]
-        : [],
-      final: 'dns-remote',
+      rules: cnDirect ? [{ domain_suffix: CN_DIRECT_DOMAINS, server: 'dns-direct' }] : [],
+      final: finalDns,
       strategy: 'prefer_ipv4'
     },
     inbounds,
     outbounds,
     route: {
       rules: routeRules,
-      final: 'proxy',
+      final: finalOutbound,
       auto_detect_interface: req.takeoverMode === 'tun',
       default_domain_resolver: 'dns-direct'
     },

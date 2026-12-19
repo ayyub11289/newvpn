@@ -793,3 +793,172 @@ test('4b. electron-builder.yml and CI signtoolOptions override pass electron-bui
     validateSchema(electronBuilderSchema, withCiOverride);
   });
 });
+
+// ============================================================================
+// 5. Clash YAML Reality/WS/gRPC Parsing, 3-Mode Routing & Policy Vault Persistence
+// ============================================================================
+
+test('5a. Subscription parser supports Clash YAML VLESS Reality, VMess WS, Trojan gRPC, WireGuard reserved, and legacy SS Base64', () => {
+  const { parseSubscriptionContent } = require('../dist-electron/core/subscriptionParser.js');
+  const clashRaw = `
+proxies:
+  - name: 东京 VLESS Reality
+    type: vless
+    server: jp-reality.example.com
+    port: 443
+    uuid: 11111111-2222-3333-4444-555555555555
+    tls: true
+    servername: www.microsoft.com
+    flow: xtls-rprx-vision
+    client-fingerprint: firefox
+    packet-encoding: xudp
+    reality-opts:
+      public-key: TEST_REALITY_PUBLIC_KEY_123
+      short-id: a1b2c3d4
+  - name: 洛杉矶 VMess WS
+    type: vmess
+    server: lax-ws.example.com
+    port: 8443
+    uuid: 99999999-8888-7777-6666-555555555555
+    alterId: 0
+    cipher: auto
+    tls: true
+    servername: cdn.example.com
+    network: ws
+    ws-opts:
+      path: /v2ray
+      headers:
+        Host: cdn.example.com
+  - name: 香港 Trojan gRPC
+    type: trojan
+    server: hk-grpc.example.com
+    port: 443
+    password: trojan-secret-pw
+    sni: hk-grpc.example.com
+    network: grpc
+    grpc-opts:
+      grpc-service-name: gunService
+  - name: WARP WireGuard
+    type: wireguard
+    server: 162.159.192.1
+    port: 2408
+    ip: 172.16.0.2
+    private-key: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+    public-key: BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=
+    reserved: [12, 34, 56]
+`;
+
+  const parsed = parseSubscriptionContent(clashRaw);
+  assert.equal(parsed.length, 4);
+
+  const vless = parsed[0];
+  assert.equal(vless.protocolType, 'vless');
+  assert.equal(vless.outbound.flow, 'xtls-rprx-vision');
+  assert.equal(vless.outbound.packet_encoding, 'xudp');
+  assert.equal(vless.outbound.tls.utls.fingerprint, 'firefox');
+  assert.equal(vless.outbound.tls.reality.public_key, 'TEST_REALITY_PUBLIC_KEY_123');
+  assert.equal(vless.outbound.tls.reality.short_id, 'a1b2c3d4');
+
+  const vmess = parsed[1];
+  assert.equal(vmess.protocolType, 'vmess');
+  assert.equal(vmess.outbound.transport.type, 'ws');
+  assert.equal(vmess.outbound.transport.path, '/v2ray');
+  assert.equal(vmess.outbound.transport.headers.Host, 'cdn.example.com');
+
+  const trojan = parsed[2];
+  assert.equal(trojan.protocolType, 'trojan');
+  assert.equal(trojan.outbound.transport.type, 'grpc');
+  assert.equal(trojan.outbound.transport.service_name, 'gunService');
+
+  const wg = parsed[3];
+  assert.equal(wg.protocolType, 'wireguard');
+  assert.deepEqual(wg.outbound.peers[0].reserved, [12, 34, 56]);
+
+  // Legacy full-base64 ss:// URI
+  const legacySsRaw = 'ss://' + Buffer.from('aes-256-gcm:myStrongPass@198.51.100.22:8388').toString('base64') + '#SG-LegacySS';
+  const ssNodes = parseSubscriptionContent(legacySsRaw);
+  assert.equal(ssNodes.length, 1);
+  assert.equal(ssNodes[0].outbound.method, 'aes-256-gcm');
+  assert.equal(ssNodes[0].outbound.password, 'myStrongPass');
+  assert.equal(ssNodes[0].port, 8388);
+});
+
+test('5b. buildSingBoxConfig supports rule / global / direct routing modes and dynamic telemetry ports', async () => {
+  const { buildSingBoxConfig, NETSHIELD_BLOCKED_DOMAINS } = require('../dist-electron/core/configBuilder.js');
+  const node = makeRealNode('route-node');
+
+  const ruleCfg = buildSingBoxConfig(makeConnectReq(node, { routingMode: 'rule' }));
+  assert.equal(ruleCfg.route.final, 'proxy');
+  assert.equal(ruleCfg.dns.final, 'dns-remote');
+  assert.ok(ruleCfg.dns.rules.length > 0, 'Rule mode splits CN DNS to dns-direct');
+
+  const globalCfg = buildSingBoxConfig(makeConnectReq(node, { routingMode: 'global' }));
+  assert.equal(globalCfg.route.final, 'proxy');
+  assert.equal(globalCfg.dns.final, 'dns-remote');
+  assert.equal(globalCfg.dns.rules.length, 0, 'Global mode routes all DNS through remote DoH');
+
+  const directCfg = buildSingBoxConfig(makeConnectReq(node, { routingMode: 'direct' }));
+  assert.equal(directCfg.route.final, 'direct');
+  assert.equal(directCfg.dns.final, 'dns-direct');
+
+  // Verify dynamic port propagation in TelemetrySnapshot and zero fake 1428 counter
+  const binDir = makeTempDir('veil-bin-');
+  const dataDir = makeTempDir('veil-data-');
+  const guard = new WinProxyGuard(dataDir, makeMockRegistry().ops());
+  const mgr = new SingBoxManager(binDir, dataDir, () => {}, {
+    proxyGuard: guard,
+    disableTelemetryLoop: true,
+    pickPorts: async () => ({ mixedPort: 27890, socksPort: 27891, clashApiPort: 29190 }),
+    validateConfigStdin: async () => ({ ok: true }),
+    spawnProcess: () => makeFakeChild(),
+    waitForPortListening: async () => true,
+    verifyRemoteReachability: async () => ({ ok: true, exitIp: '203.0.113.88' })
+  });
+
+  assert.equal(mgr.getSnapshot().blockedCount, 0, 'Initial blockedCount must be 0, not fake 1428');
+  assert.equal(mgr.getSnapshot().activeIp, '本地直连', 'Disconnected IP must not be fake 114.88.204.17');
+
+  await mgr.connect(makeConnectReq(node));
+  const snap = mgr.getSnapshot();
+  assert.equal(snap.mixedPort, 27890);
+  assert.equal(snap.socksPort, 27891);
+  assert.equal(snap.netShieldRuleCount, NETSHIELD_BLOCKED_DOMAINS.length);
+
+  await mgr.disconnect();
+  fs.rmSync(binDir, { recursive: true, force: true });
+  fs.rmSync(dataDir, { recursive: true, force: true });
+});
+
+test('5c. SecureVault persists routingMode, security toggles, autopilot rules, and custom .exe splitApps', () => {
+  const dataDir = makeTempDir('veil-vault-policies-');
+  const fakeCrypto = {
+    isEncryptionAvailable: () => true,
+    encryptString: (s) => Buffer.from(s, 'utf8'),
+    decryptString: (b) => b.toString('utf8')
+  };
+
+  const vault1 = new SecureVault(dataDir, fakeCrypto);
+  assert.equal(vault1.getState().routingMode, 'rule');
+  assert.ok(vault1.getState().splitApps.length >= 5);
+
+  const customApps = [
+    { id: 'custom_dingtalk', name: '钉钉', proc: 'DingTalk.exe', executables: ['DingTalk.exe'], mode: 'bypass' },
+    ...vault1.getState().splitApps
+  ];
+  const toggledSec = vault1.getState().security.map((s) => (s.id === 'netshield' ? { ...s, enabled: false } : s));
+
+  vault1.update({
+    routingMode: 'global',
+    security: toggledSec,
+    splitApps: customApps
+  });
+
+  // Reload from disk in a fresh SecureVault instance
+  const vault2 = new SecureVault(dataDir, fakeCrypto);
+  assert.equal(vault2.getState().routingMode, 'global');
+  assert.equal(vault2.getState().security.find((s) => s.id === 'netshield').enabled, false);
+  assert.equal(vault2.getState().splitApps[0].id, 'custom_dingtalk');
+  assert.deepEqual(vault2.getState().splitApps[0].executables, ['DingTalk.exe']);
+
+  fs.rmSync(dataDir, { recursive: true, force: true });
+});

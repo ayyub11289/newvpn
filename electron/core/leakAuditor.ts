@@ -279,8 +279,29 @@ export function probeHttps204ViaProxy(
 export async function verifyRemoteReachabilityViaProxy(
   proxyPort: number,
   signal?: AbortSignal,
-  timeoutMs = 5500
+  timeoutMs = 5500,
+  directMode = false
 ): Promise<RemoteReachabilityResult> {
+  if (directMode) {
+    // In explicit global-direct mode, verify local proxy forwards HTTPS to direct-reachable endpoints (including mainland China)
+    const cn204 = await probeHttps204ViaProxy(
+      proxyPort,
+      'connect.rom.miui.com',
+      '/generate_204',
+      Math.min(timeoutMs, 4000),
+      signal
+    );
+    if (cn204.ok) {
+      const directIp = await probeDirectPublicIp(2500);
+      return {
+        ok: true,
+        exitIp: directIp || undefined,
+        probeTarget: 'https://connect.rom.miui.com/generate_204',
+        latencyMs: cn204.latencyMs
+      };
+    }
+  }
+
   const cf = await probeExitIpViaProxy(proxyPort, timeoutMs, signal);
   if (cf.ok) {
     return {
@@ -313,6 +334,125 @@ export async function verifyRemoteReachabilityViaProxy(
     ok: false,
     reason: cf.reason && gstatic.reason ? `${cf.reason}；备用 HTTPS 探测 ${gstatic.reason}` : cf.reason || gstatic.reason || '远端不可达'
   };
+}
+
+/**
+ * Probes the host's real direct public IP address over HTTPS (without fake hardcoded placeholders).
+ * Falls back gracefully to null when offline.
+ */
+export async function probeDirectPublicIp(timeoutMs = 3200): Promise<string | null> {
+  const endpoints = ['https://4.ipw.cn', 'https://api.ipify.org', 'https://1.1.1.1/cdn-cgi/trace'];
+  for (const url of endpoints) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const res = await fetch(url, {
+        headers: { 'User-Agent': 'VEIL-VPN/1.3' },
+        signal: controller.signal
+      });
+      clearTimeout(timer);
+      if (!res.ok) continue;
+      const text = (await res.text()).trim();
+      if (url.endsWith('/trace')) {
+        const m = text.match(/^ip=([0-9a-fA-F.:]+)$/m);
+        if (m) return m[1].trim();
+      } else if (/^(?:\d{1,3}\.){3}\d{1,3}$/.test(text) || /^[0-9a-fA-F:]+$/.test(text)) {
+        return text;
+      }
+    } catch {
+      clearTimeout(timer);
+    }
+  }
+  return null;
+}
+
+/**
+ * Streams a real HTTPS payload through the active local HTTP CONNECT proxy (127.0.0.1:<proxyPort>)
+ * from speed.cloudflare.com so Clash API telemetry measures authentic encrypted tunnel throughput.
+ */
+export function runProxyThroughputStream(
+  proxyPort: number,
+  bytes = 16_000_000,
+  maxDurationMs = 6000,
+  signal?: AbortSignal
+): Promise<{ ok: boolean; bytesRead: number; durationMs: number; mbps: number; error?: string }> {
+  return new Promise((resolve) => {
+    const startedAt = performance.now();
+    let bytesRead = 0;
+    let settled = false;
+    let tlsSock: tls.TLSSocket | null = null;
+    let rawSock: net.Socket | null = null;
+
+    const req = http.request({
+      host: '127.0.0.1',
+      port: proxyPort,
+      method: 'CONNECT',
+      path: 'speed.cloudflare.com:443'
+    });
+
+    const finish = (ok: boolean, error?: string) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
+      try {
+        req.destroy();
+      } catch {
+        // ignore
+      }
+      try {
+        tlsSock?.destroy();
+      } catch {
+        // ignore
+      }
+      try {
+        rawSock?.destroy();
+      } catch {
+        // ignore
+      }
+      const durationMs = Math.max(1, Math.round(performance.now() - startedAt));
+      const mbps = Number((bytesRead / (1024 * 1024) / (durationMs / 1000)).toFixed(2));
+      resolve({ ok: ok || bytesRead > 65536, bytesRead, durationMs, mbps, error });
+    };
+
+    const onAbort = () => finish(false, '测速已取消');
+    signal?.addEventListener('abort', onAbort, { once: true });
+
+    const timer = setTimeout(() => finish(bytesRead > 0), maxDurationMs);
+
+    req.on('connect', (res, socket) => {
+      rawSock = socket;
+      if (res.statusCode !== 200) {
+        finish(false, `代理 CONNECT 返回 HTTP ${res.statusCode ?? 'unknown'}`);
+        return;
+      }
+      tlsSock = tls.connect({ socket, servername: 'speed.cloudflare.com', rejectUnauthorized: true }, () => {
+        tlsSock?.write(
+          `GET /__down?bytes=${bytes} HTTP/1.1\r\nHost: speed.cloudflare.com\r\nUser-Agent: VEIL-VPN-SpeedTest/1.3\r\nConnection: close\r\n\r\n`
+        );
+      });
+      let headerSkipped = false;
+      let headBuf = '';
+      tlsSock.on('data', (chunk: Buffer) => {
+        if (!headerSkipped) {
+          headBuf += chunk.toString('latin1');
+          const idx = headBuf.indexOf('\r\n\r\n');
+          if (idx >= 0) {
+            headerSkipped = true;
+            bytesRead += Math.max(0, headBuf.length - (idx + 4));
+            headBuf = '';
+          }
+        } else {
+          bytesRead += chunk.length;
+        }
+      });
+      tlsSock.on('end', () => finish(bytesRead > 0));
+      tlsSock.on('error', (err) => finish(false, err.message));
+    });
+
+    req.on('error', (err) => finish(false, err.message));
+    req.end();
+  });
 }
 
 async function inspectWindowsDnsServers(): Promise<string[]> {

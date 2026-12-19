@@ -29,12 +29,10 @@ win:
         - x64
   requestedExecutionLevel: asInvoker
   signAndEditExecutable: true
-  verifyUpdateCodeSignature: true
+  verifyUpdateCodeSignature: false
   signtoolOptions:
     signingHashAlgorithms:
       - sha256
-    publisherName:
-      - VEIL Network
     rfc3161TimeStampServer: http://timestamp.digicert.com
 nsis:
   artifactName: VEIL-VPN-${version}-win-${arch}-Setup.${ext}

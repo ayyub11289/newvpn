@@ -1,5 +1,6 @@
 export type TunnelStatus = 'disconnected' | 'connecting' | 'connected';
 export type ProtocolMode = 'wireguard' | 'stealth' | 'openvpn';
+export type RoutingMode = 'rule' | 'global' | 'direct';
 export type TakeoverMode = 'system-proxy' | 'tun';
 export type NavTab = 'overview' | 'nodes' | 'security' | 'diagnostics';
 export type MapProjection = 'globe' | 'flat';
@@ -58,7 +59,8 @@ export interface ConnectRequest {
   node: VpnNode;
   entryNode?: VpnNode;
   multiHop: boolean;
-  protocol: ProtocolMode;
+  protocol?: ProtocolMode;
+  routingMode?: RoutingMode;
   takeoverMode: TakeoverMode;
   security: SecurityToggle[];
   autopilot: AutoPilotRule[];
@@ -73,7 +75,11 @@ export interface VaultState {
   entryNodeId: string | null;
   multiHop: boolean;
   protocol: ProtocolMode;
+  routingMode: RoutingMode;
   takeoverMode: TakeoverMode;
+  security: SecurityToggle[];
+  autopilot: AutoPilotRule[];
+  splitApps: SplitAppRule[];
   encryptedAtRest: boolean;
   storageWarning?: string;
 }
@@ -96,9 +102,13 @@ export interface TelemetrySnapshot {
   totalGB: number;
   uptimeSeconds: number;
   blockedCount: number;
+  netShieldRuleCount: number;
   activeIp: string;
   activePing: number;
   activeNodeId: string;
+  mixedPort: number;
+  socksPort: number;
+  speedTesting: boolean;
   wifiSsid: string | null;
   wifiOpen: boolean;
   killSwitchTripped: boolean;
