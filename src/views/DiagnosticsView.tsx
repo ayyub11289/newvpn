@@ -49,8 +49,18 @@ export const DiagnosticsView: React.FC<DiagnosticsViewProps> = ({
   const hops = [
     {
       step: 'HOP 01',
-      name: takeoverMode === 'tun' ? 'Win11 虚拟网卡 (Ethernet-Net0)' : `Win11 本地混合代理端口 (127.0.0.1:${mixedPort})`,
-      meta: takeoverMode === 'tun' ? '172.24.88.1/30 · 内核态 L3 接管' : 'WinINet 注册表守护 · 崩溃自动还原',
+      name:
+        takeoverMode === 'tun'
+          ? 'Win11 虚拟网卡 (Ethernet-Net0)'
+          : takeoverMode === 'isolated'
+          ? `VEIL 应用保险箱隔离端口 (127.0.0.1:${mixedPort})`
+          : `Win11 本地混合代理端口 (127.0.0.1:${mixedPort})`,
+      meta:
+        takeoverMode === 'tun'
+          ? '172.24.88.1/30 · 内核态 L3 接管'
+          : takeoverMode === 'isolated'
+          ? '双 VPN 零冲突共存 · 不修改系统注册表，仅授权保险箱客户端接入'
+          : 'WinINet 注册表守护 · 崩溃自动还原',
       ping: '0.4 ms'
     },
     {

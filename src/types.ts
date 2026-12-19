@@ -1,9 +1,48 @@
 export type TunnelStatus = 'disconnected' | 'connecting' | 'connected';
 export type ProtocolMode = 'wireguard' | 'stealth' | 'openvpn';
 export type RoutingMode = 'rule' | 'global' | 'direct';
-export type TakeoverMode = 'system-proxy' | 'tun';
-export type NavTab = 'overview' | 'nodes' | 'security' | 'diagnostics';
+export type TakeoverMode = 'system-proxy' | 'tun' | 'isolated';
+export type NavTab = 'overview' | 'nodes' | 'vault' | 'security' | 'diagnostics';
 export type MapProjection = 'globe' | 'flat';
+
+export type ProtectedAppKind = 'electron-client' | 'isolated-browser' | 'ai-terminal' | 'custom-exe';
+
+export interface ProtectedAppItem {
+  id: string;
+  name: string;
+  exePath: string;
+  exeName: string;
+  args?: string;
+  targetUrl?: string;
+  kind: ProtectedAppKind;
+  pinnedNodeId: string | null;
+  blockRestrictedRegions: boolean;
+  guardWhenLocked: boolean;
+  killOnDisconnect: boolean;
+}
+
+export interface ProtectedAppCandidate {
+  name: string;
+  exePath: string;
+  exeName: string;
+  kind: ProtectedAppKind;
+  targetUrl?: string;
+  desc: string;
+}
+
+export interface AppVaultRuntimeState {
+  runningAppIds: string[];
+  guardActive: boolean;
+  lastInterceptedMsg?: string;
+  lastInterceptedAt?: string;
+}
+
+export interface LaunchAppResult {
+  ok: boolean;
+  needsConnect?: boolean;
+  targetNodeId?: string;
+  message: string;
+}
 
 export interface VpnNode {
   id: string;
@@ -80,6 +119,7 @@ export interface VaultState {
   security: SecurityToggle[];
   autopilot: AutoPilotRule[];
   splitApps: SplitAppRule[];
+  protectedApps: ProtectedAppItem[];
   encryptedAtRest: boolean;
   storageWarning?: string;
 }
@@ -162,6 +202,12 @@ export interface VeilBridgeAPI {
   downloadUpdate: () => Promise<void>;
   installUpdate: () => Promise<void>;
   windowControl: (action: 'minimize' | 'maximize' | 'hide-to-tray' | 'show-main') => Promise<void>;
+  scanProtectedAppCandidates: () => Promise<ProtectedAppCandidate[]>;
+  pickProtectedAppExe: () => Promise<{ exePath: string; exeName: string; name: string } | null>;
+  getAppVaultRuntime: () => Promise<AppVaultRuntimeState>;
+  launchProtectedApp: (appId: string) => Promise<LaunchAppResult>;
+  stopProtectedApp: (appId: string) => Promise<void>;
+  onAppVaultRuntime: (cb: (state: AppVaultRuntimeState) => void) => () => void;
   onTelemetry: (cb: (snap: TelemetrySnapshot) => void) => () => void;
   onVaultChanged: (cb: (vault: VaultState) => void) => () => void;
   onUpdateState: (cb: (state: UpdateState) => void) => () => void;

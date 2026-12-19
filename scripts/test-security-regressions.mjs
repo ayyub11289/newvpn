@@ -962,3 +962,198 @@ test('5c. SecureVault persists routingMode, security toggles, autopilot rules, a
 
   fs.rmSync(dataDir, { recursive: true, force: true });
 });
+
+// ============================================================================
+// 6. Dual-VPN Isolated Coexistence Mode & Protected App Vault / Process Guard
+// ============================================================================
+
+test('6a. Dual-VPN Isolated Mode ("isolated") never overwrites or disables another running VPN system proxy', async () => {
+  const binDir = makeTempDir('veil-iso-bin-');
+  const dataDir = makeTempDir('veil-iso-data-');
+  // Simulate another VPN already running on the user's PC at 127.0.0.1:7890
+  const reg = makeMockRegistry({
+    ProxyEnable: '0x1',
+    ProxyServer: '127.0.0.1:7890',
+    ProxyOverride: 'localhost;<local>'
+  });
+  const guard = new WinProxyGuard(dataDir, reg.ops());
+  let currentChild = null;
+  const lostReasons = [];
+
+  const mgr = new SingBoxManager(binDir, dataDir, () => {}, {
+    proxyGuard: guard,
+    disableTelemetryLoop: true,
+    onTunnelLost: (r) => lostReasons.push(r),
+    pickPorts: async () => ({ mixedPort: 17890, socksPort: 17891, clashApiPort: 19190 }),
+    validateConfigStdin: async () => ({ ok: true }),
+    spawnProcess: () => {
+      currentChild = makeFakeChild();
+      return currentChild;
+    },
+    waitForPortListening: async () => true,
+    verifyRemoteReachability: async () => ({ ok: true, exitIp: '198.51.100.123', latencyMs: 28 })
+  });
+
+  await mgr.connect(makeConnectReq(makeRealNode('us-clean'), { takeoverMode: 'isolated' }));
+  assert.equal(mgr.getSnapshot().status, 'connected');
+  assert.equal(mgr.getSnapshot().mixedPort, 17890);
+  assert.equal(reg.writes.length, 0, 'Isolated mode must make ZERO Windows registry writes');
+  assert.equal(reg.store.ProxyEnable, '0x1');
+  assert.equal(reg.store.ProxyServer, '127.0.0.1:7890', 'Other VPN system proxy remains untouched');
+
+  // Disconnect VEIL -> other VPN proxy STILL untouched, and onTunnelLost fires
+  await mgr.disconnect();
+  assert.equal(reg.writes.length, 0);
+  assert.equal(reg.store.ProxyEnable, '0x1');
+  assert.equal(reg.store.ProxyServer, '127.0.0.1:7890');
+  assert.deepEqual(lostReasons, ['disconnect']);
+
+  // Reconnect and simulate unexpected kernel crash -> onTunnelLost('crash') fires, other VPN still untouched
+  await mgr.connect(makeConnectReq(makeRealNode('us-clean'), { takeoverMode: 'isolated' }));
+  currentChild.exitCode = 1;
+  currentChild.emit('exit', 1, null);
+  assert.equal(mgr.getSnapshot().status, 'disconnected');
+  assert.equal(reg.writes.length, 0);
+  assert.deepEqual(lostReasons, ['disconnect', 'crash']);
+
+  fs.rmSync(binDir, { recursive: true, force: true });
+  fs.rmSync(dataDir, { recursive: true, force: true });
+});
+
+test('6b. AppVaultManager blocks launch when VPN off or on HK node, intercepts desktop unauthorized opens, and injects anti-leak flags', async () => {
+  const { AppVaultManager } = require('../dist-electron/core/appVaultManager.js');
+  const dataDir = makeTempDir('veil-appvault-');
+
+  const usNode = { ...makeRealNode('us-1'), code: 'US', country: '美国', city: '洛杉矶' };
+  const hkNode = { ...makeRealNode('hk-1'), code: 'HK', country: '中国香港', city: '香港 #01' };
+
+  const apps = [
+    {
+      id: 'app-claude',
+      name: 'Claude 桌面版',
+      exePath: 'C:\\FakeApps\\Claude.exe',
+      exeName: 'Claude.exe',
+      kind: 'electron-client',
+      pinnedNodeId: usNode.id,
+      blockRestrictedRegions: true,
+      guardWhenLocked: true,
+      killOnDisconnect: true
+    },
+    {
+      id: 'app-edge-sandbox',
+      name: 'Claude Edge 沙盒',
+      exePath: 'C:\\FakeApps\\msedge.exe',
+      exeName: 'msedge.exe',
+      kind: 'isolated-browser',
+      targetUrl: 'https://claude.ai',
+      pinnedNodeId: usNode.id,
+      blockRestrictedRegions: true,
+      guardWhenLocked: false,
+      killOnDisconnect: true
+    }
+  ];
+
+  let curSnap = {
+    status: 'disconnected',
+    handshakeStep: 0,
+    engineMode: 'live',
+    downMBps: 0,
+    upMBps: 0,
+    totalGB: 0,
+    uptimeSeconds: 0,
+    blockedCount: 0,
+    netShieldRuleCount: 25,
+    activeIp: '本地直连',
+    activePing: 0,
+    activeNodeId: '',
+    mixedPort: 17890,
+    socksPort: 17891,
+    speedTesting: false,
+    wifiSsid: null,
+    wifiOpen: false,
+    killSwitchTripped: false
+  };
+
+  let runningExes = new Set();
+  const killedImages = [];
+  const killedPids = [];
+  const spawnedCalls = [];
+  const alerts = [];
+  let nextPid = 4100;
+
+  const vaultMgr = new AppVaultManager({
+    userDataDir: dataDir,
+    getApps: () => apps,
+    getNodes: () => [usNode, hkNode],
+    getTakeoverMode: () => 'isolated',
+    getTelemetry: () => curSnap,
+    getPorts: () => ({ mixedPort: 17890, socksPort: 17891, clashApiPort: 19190 }),
+    onRuntimeChanged: () => {},
+    onInterceptAlert: (m) => alerts.push(m),
+    deps: {
+      disableGuardLoop: true,
+      fileExists: () => true,
+      listRunningExeNames: async () => runningExes,
+      killByImageName: async (img) => {
+        killedImages.push(img);
+        runningExes.delete(img.toLowerCase());
+      },
+      killByPidTree: async (pid) => {
+        killedPids.push(pid);
+      },
+      spawnApp: (exePath, args, env) => {
+        const fake = new EventEmitter();
+        fake.pid = ++nextPid;
+        spawnedCalls.push({ exePath, args, env, pid: fake.pid });
+        return fake;
+      }
+    }
+  });
+
+  // 1. Disconnected: launch is rejected AND unauthorized desktop open of Claude.exe is intercepted & killed
+  const resDisconnected = await vaultMgr.launchAuthorizedApp('app-claude');
+  assert.equal(resDisconnected.ok, false);
+  assert.equal(resDisconnected.needsConnect, true);
+
+  // User tries to double-click Claude.exe on Desktop while VPN is off (and msedge.exe is also open normally)
+  runningExes = new Set(['claude.exe', 'msedge.exe']);
+  await vaultMgr.checkProcessesOnce();
+  assert.deepEqual(killedImages, ['Claude.exe'], 'Claude.exe must be killed, while normal msedge.exe is NEVER killed by image name');
+  assert.equal(alerts.length, 1);
+
+  // 2. Connected to Hong Kong (restricted region): launch is blocked!
+  curSnap = { ...curSnap, status: 'connected', activeNodeId: hkNode.id, activeIp: '103.214.20.88' };
+  const resHk = await vaultMgr.launchAuthorizedApp('app-claude');
+  assert.equal(resHk.ok, false);
+  assert.match(resHk.message, /受限地区/);
+
+  // 3. Connected to US clean node: authorized launch succeeds with proxy + WebRTC/DNS anti-leak flags!
+  curSnap = { ...curSnap, status: 'connected', activeNodeId: usNode.id, activeIp: '198.51.100.10' };
+  const resUs = await vaultMgr.launchAuthorizedApp('app-claude');
+  assert.equal(resUs.ok, true);
+  assert.equal(spawnedCalls.length, 1);
+  assert.ok(spawnedCalls[0].args.includes('--proxy-server=http://127.0.0.1:17890'));
+  assert.ok(spawnedCalls[0].args.includes('--force-webrtc-ip-handling-policy=disable_non_proxied_udp'));
+  assert.equal(spawnedCalls[0].env.HTTPS_PROXY, 'http://127.0.0.1:17890');
+  assert.equal(spawnedCalls[0].env.ALL_PROXY, 'socks5://127.0.0.1:17891');
+
+  // Launch isolated Edge browser sandbox -> uses dedicated --user-data-dir & opens https://claude.ai
+  const resBrowser = await vaultMgr.launchAuthorizedApp('app-edge-sandbox');
+  assert.equal(resBrowser.ok, true);
+  assert.ok(spawnedCalls[1].args.some((a) => a.startsWith('--user-data-dir=')));
+  assert.ok(spawnedCalls[1].args.includes('https://claude.ai'));
+
+  // ProcessGuard check while authorized & connected on US node -> does NOT kill Claude.exe
+  killedImages.length = 0;
+  runningExes = new Set(['claude.exe', 'msedge.exe']);
+  await vaultMgr.checkProcessesOnce();
+  assert.equal(killedImages.length, 0);
+
+  // 4. VPN unexpectedly drops -> handleTunnelLost kills BOTH Claude (PID + image) AND isolated Edge sandbox PID (without killing normal Edge by image!)
+  const killedCount = await vaultMgr.handleTunnelLost('crash');
+  assert.equal(killedCount, 2);
+  assert.deepEqual(killedPids, [4101, 4102]);
+  assert.deepEqual(killedImages, ['Claude.exe']);
+
+  fs.rmSync(dataDir, { recursive: true, force: true });
+});

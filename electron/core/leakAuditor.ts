@@ -607,9 +607,16 @@ export async function runRealLeakAudit(opts: {
       detail:
         opts.takeoverMode === 'tun'
           ? `仅检查了配置与网卡 DNS（未执行独立外网 DNS 泄露实测）：TUN 配置启用了 hijack-dns → DoH 1.1.1.1；当前 Windows 网卡 DNS: ${sysDns.join(', ') || '默认'}`
+          : opts.takeoverMode === 'isolated'
+          ? `双 VPN 共存隔离模式：不接管系统全局 DNS，仅从 VEIL「应用保险箱」启动的客户端通过 --host-resolver-rules 与本地代理端口 127.0.0.1:${pMixed} 走远程 DoH 解析`
           : `系统代理模式仅覆盖遵循 Windows 系统代理的应用域名解析，不拦截直连进程或自定义 UDP DNS（当前网卡 DNS: ${sysDns.join(', ') || '未知'}）`,
-      status: 'warn',
-      badge: opts.takeoverMode === 'tun' ? '仅检查了配置 (TUN)' : '仅覆盖代理应用',
+      status: opts.takeoverMode === 'isolated' ? 'idle' : 'warn',
+      badge:
+        opts.takeoverMode === 'tun'
+          ? '仅检查了配置 (TUN)'
+          : opts.takeoverMode === 'isolated'
+          ? '仅覆盖应用仓'
+          : '仅覆盖代理应用',
       verified: false,
       checkType: 'config-only'
     },
@@ -619,10 +626,17 @@ export async function runRealLeakAudit(opts: {
       detail: opts.killSwitchEnabled
         ? opts.takeoverMode === 'tun'
           ? 'TUN strict_route 仅在 sing-box 进程运行期间防止绕过；若内核崩溃或被强制结束，本客户端目前不提供独立于内核的系统防火墙阻断，IPv4/IPv6/DNS 将回退默认网卡。'
+          : opts.takeoverMode === 'isolated'
+          ? '双 VPN 共存隔离模式：不干涉本机其他 VPN 或系统代理；VEIL 断线或崩溃时通过「应用保险箱断线急停」立即终止受保护客户端进程防止裸连。'
           : '系统代理模式下若内核异常崩溃，将保留失效代理地址以阻断遵循 Windows 系统代理（WinINet）的应用；不覆盖忽略系统代理的直连软件、原始 socket 或 UDP 流量。'
         : 'Kill Switch 当前已关闭，内核异常退出后会自动恢复原系统代理设置。',
       status: 'warn',
-      badge: opts.killSwitchEnabled ? '仅检查了配置 (有限保护)' : '未开启',
+      badge:
+        opts.takeoverMode === 'isolated'
+          ? '应用仓断线急停'
+          : opts.killSwitchEnabled
+          ? '仅检查了配置 (有限保护)'
+          : '未开启',
       verified: false,
       checkType: 'config-only'
     },

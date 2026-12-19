@@ -1,7 +1,50 @@
 export type TunnelStatus = 'disconnected' | 'connecting' | 'connected';
 export type ProtocolMode = 'wireguard' | 'stealth' | 'openvpn';
 export type RoutingMode = 'rule' | 'global' | 'direct';
-export type TakeoverMode = 'system-proxy' | 'tun';
+export type TakeoverMode = 'system-proxy' | 'tun' | 'isolated';
+
+export type ProtectedAppKind = 'electron-client' | 'isolated-browser' | 'ai-terminal' | 'custom-exe';
+
+export interface ProtectedAppItem {
+  id: string;
+  name: string;
+  exePath: string;
+  exeName: string;
+  args?: string;
+  targetUrl?: string;
+  kind: ProtectedAppKind;
+  /** Optional pinned safe VpnNode id; auto-connects to this node before launching */
+  pinnedNodeId: string | null;
+  /** Block launch & kill if tunnel is connected to restricted AI regions (HK/MO/CN/RU) */
+  blockRestrictedRegions: boolean;
+  /** Intercept & terminate if launched outside VEIL App Vault or while VPN is disconnected */
+  guardWhenLocked: boolean;
+  /** Immediately kill app process if VPN tunnel drops or crashes */
+  killOnDisconnect: boolean;
+}
+
+export interface ProtectedAppCandidate {
+  name: string;
+  exePath: string;
+  exeName: string;
+  kind: ProtectedAppKind;
+  targetUrl?: string;
+  desc: string;
+}
+
+export interface AppVaultRuntimeState {
+  runningAppIds: string[];
+  guardActive: boolean;
+  lastInterceptedMsg?: string;
+  lastInterceptedAt?: string;
+}
+
+export interface LaunchAppResult {
+  ok: boolean;
+  needsConnect?: boolean;
+  targetNodeId?: string;
+  message: string;
+}
 
 export interface VpnNode {
   id: string;
@@ -79,6 +122,7 @@ export interface VaultState {
   security: SecurityToggle[];
   autopilot: AutoPilotRule[];
   splitApps: SplitAppRule[];
+  protectedApps: ProtectedAppItem[];
   encryptedAtRest: boolean;
   /** Present when OS encryption is unavailable so plaintext credentials are NOT written to disk. */
   storageWarning?: string;

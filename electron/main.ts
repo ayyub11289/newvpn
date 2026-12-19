@@ -2,10 +2,12 @@ import {
   app,
   BrowserWindow,
   clipboard,
+  dialog,
   globalShortcut,
   ipcMain,
   Menu,
   nativeImage,
+  Notification,
   powerMonitor,
   screen,
   shell,
@@ -21,7 +23,8 @@ import { measureTcpPing, runRealLeakAudit } from './core/leakAuditor';
 import { AppUpdaterController } from './core/updater';
 import { SecureVault } from './core/secureVault';
 import { redactSecrets } from './core/secretRedactor';
-import { ConnectRequest, TakeoverMode, TelemetrySnapshot, TunnelStatus, UpdateState, VaultState } from './types';
+import { AppVaultManager, isRestrictedAiNode, scanInstalledAppCandidates } from './core/appVaultManager';
+import { AppVaultRuntimeState, ConnectRequest, TakeoverMode, TelemetrySnapshot, TunnelStatus, UpdateState, VaultState } from './types';
 
 let mainWindow: BrowserWindow | null = null;
 let trayWindow: BrowserWindow | null = null;
@@ -29,6 +32,7 @@ let tray: Tray | null = null;
 let manager: SingBoxManager | null = null;
 let updater: AppUpdaterController | null = null;
 let vault: SecureVault | null = null;
+let appVault: AppVaultManager | null = null;
 let isQuitting = false;
 let latestTelemetry: TelemetrySnapshot | null = null;
 
@@ -254,6 +258,7 @@ function setupTray(): void {
       label: '安全断开并退出 VEIL',
       click: async () => {
         isQuitting = true;
+        await appVault?.shutdown();
         await manager?.shutdown();
         app.quit();
       }
@@ -280,6 +285,24 @@ function broadcastVault(state: VaultState): void {
   trayWindow?.webContents.send('vault:changed', state);
 }
 
+function broadcastAppVaultRuntime(state: AppVaultRuntimeState): void {
+  mainWindow?.webContents.send('appvault:runtime', state);
+  trayWindow?.webContents.send('appvault:runtime', state);
+}
+
+function notifyVaultInterception(msg: string): void {
+  mainWindow?.webContents.send('app:quick-action', `vault-alert:${msg}`);
+  try {
+    if (Notification.isSupported()) {
+      new Notification({ title: 'VEIL 应用保险箱防泄露拦截', body: msg }).show();
+    } else if (tray && process.platform === 'win32') {
+      tray.displayBalloon({ title: 'VEIL 应用保险箱防泄露拦截', content: msg, iconType: 'warning' });
+    }
+  } catch {
+    // ignore OS notification errors
+  }
+}
+
 function registerIpc(): void {
   ipcMain.handle('core:capabilities', async () => {
     return manager!.getCapabilities();
@@ -296,6 +319,10 @@ function registerIpc(): void {
   });
 
   ipcMain.handle('tunnel:connect', async (_e, req: ConnectRequest) => {
+    // If switching onto a restricted region node (e.g. HK) while protected AI apps are running, stop them FIRST
+    if (isRestrictedAiNode(req.node)) {
+      await appVault?.handleTunnelLost('restricted-region');
+    }
     await manager!.connect(req);
   });
 
@@ -424,6 +451,113 @@ function registerIpc(): void {
       mainWindow?.focus();
     }
   });
+
+  ipcMain.handle('appvault:scan-candidates', () => {
+    return scanInstalledAppCandidates();
+  });
+
+  ipcMain.handle('appvault:pick-exe', async () => {
+    const res = await dialog.showOpenDialog(mainWindow!, {
+      title: '选择要放入 VEIL 保险箱保护的客户端程序 (.exe)',
+      properties: ['openFile'],
+      filters: [{ name: 'Windows 可执行程序', extensions: ['exe'] }]
+    });
+    if (res.canceled || res.filePaths.length === 0) return null;
+    const exePath = res.filePaths[0];
+    const exeName = path.basename(exePath);
+    const name = path.basename(exePath, path.extname(exePath));
+    return { exePath, exeName, name };
+  });
+
+  ipcMain.handle('appvault:get-runtime', () => {
+    return appVault!.getRuntimeState();
+  });
+
+  ipcMain.handle('appvault:stop', async (_e, appId: string) => {
+    await appVault!.stopProtectedApp(appId);
+  });
+
+  ipcMain.handle('appvault:launch', async (_e, appId: string) => {
+    const v = vault!.getState();
+    const targetApp = v.protectedApps.find((a) => a.id === appId);
+    if (!targetApp) {
+      return { ok: false, message: '未找到该受保护应用配置' };
+    }
+
+    const snap = manager!.getSnapshot();
+    const curNode = v.customNodes.find((n) => n.id === snap.activeNodeId) ?? null;
+    const pinnedNode = targetApp.pinnedNodeId
+      ? v.customNodes.find((n) => n.id === targetApp.pinnedNodeId) ?? null
+      : null;
+
+    if (pinnedNode && targetApp.blockRestrictedRegions && isRestrictedAiNode(pinnedNode)) {
+      return {
+        ok: false,
+        message: `该应用绑定的节点「${pinnedNode.country} · ${pinnedNode.city}」属于受限地区（如香港），请先更换绑定节点为美/日/新地区！`
+      };
+    }
+
+    const needAutoConnect =
+      snap.status !== 'connected' ||
+      snap.engineMode !== 'live' ||
+      (pinnedNode && snap.activeNodeId !== pinnedNode.id) ||
+      (targetApp.blockRestrictedRegions && isRestrictedAiNode(curNode));
+
+    if (needAutoConnect) {
+      if (v.customNodes.length === 0) {
+        return { ok: false, message: '请先导入至少一个非受限地区节点（如美国/日本/新加坡），再启动受保护客户端' };
+      }
+
+      let chosenNode = pinnedNode;
+      if (!chosenNode) {
+        const currentPref = v.customNodes.find((n) => n.id === v.activeNodeId) ?? null;
+        if (currentPref && (!targetApp.blockRestrictedRegions || !isRestrictedAiNode(currentPref))) {
+          chosenNode = currentPref;
+        } else {
+          const safeCandidates = targetApp.blockRestrictedRegions
+            ? v.customNodes.filter((n) => !isRestrictedAiNode(n))
+            : v.customNodes;
+          if (safeCandidates.length === 0) {
+            return {
+              ok: false,
+              message: '当前节点列表中全部为受限地区（如香港）节点，为防封号已阻止启动！请导入美国/日本/新加坡等支持地区节点。'
+            };
+          }
+          const reachableSafe = safeCandidates.filter((n) => n.ping > 0);
+          chosenNode =
+            reachableSafe.length > 0
+              ? reachableSafe.reduce((a, b) => (b.ping < a.ping ? b : a), reachableSafe[0])
+              : safeCandidates[0];
+        }
+      }
+
+      const nextVault = vault!.update({ activeNodeId: chosenNode.id });
+      broadcastVault(nextVault);
+
+      const entryNode = v.entryNodeId ? v.customNodes.find((n) => n.id === v.entryNodeId) : undefined;
+      await manager!.connect({
+        node: chosenNode,
+        entryNode,
+        multiHop: v.multiHop,
+        protocol: v.protocol,
+        routingMode: v.routingMode,
+        takeoverMode: v.takeoverMode,
+        security: v.security,
+        autopilot: v.autopilot,
+        splitApps: v.splitApps
+      });
+
+      const afterSnap = manager!.getSnapshot();
+      if (afterSnap.status !== 'connected') {
+        return {
+          ok: false,
+          message: `自动连接安全节点失败（${afterSnap.error || '节点不可达'}），已阻止「${targetApp.name}」裸连启动！`
+        };
+      }
+    }
+
+    return appVault!.launchAuthorizedApp(appId);
+  });
 }
 
 app.whenReady().then(async () => {
@@ -432,6 +566,19 @@ app.whenReady().then(async () => {
 
   vault = new SecureVault(app.getPath('userData'));
   manager = new SingBoxManager(binDir, app.getPath('userData'), broadcastTelemetry);
+  appVault = new AppVaultManager({
+    userDataDir: app.getPath('userData'),
+    getApps: () => vault!.getState().protectedApps,
+    getNodes: () => vault!.getState().customNodes,
+    getTakeoverMode: () => vault!.getState().takeoverMode,
+    getTelemetry: () => manager!.getSnapshot(),
+    getPorts: () => manager!.getActivePorts(),
+    onRuntimeChanged: broadcastAppVaultRuntime,
+    onInterceptAlert: notifyVaultInterception
+  });
+  manager.setOnTunnelLost((reason) => {
+    void appVault?.handleTunnelLost(reason === 'crash' ? 'crash' : reason === 'shutdown' ? 'shutdown' : 'disconnect');
+  });
   await manager.init();
 
   updater = new AppUpdaterController(
@@ -439,6 +586,7 @@ app.whenReady().then(async () => {
       mainWindow?.webContents.send('app:update-state', st);
     },
     async () => {
+      await appVault?.shutdown();
       await manager?.shutdown();
     }
   );
@@ -479,6 +627,7 @@ app.on('before-quit', async (e) => {
     isQuitting = true;
     e.preventDefault();
     globalShortcut.unregisterAll();
+    await appVault?.shutdown();
     await manager?.shutdown();
     app.quit();
   }

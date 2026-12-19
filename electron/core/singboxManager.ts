@@ -30,6 +30,7 @@ export interface SingBoxManagerDeps {
   verifyRemoteReachability?: (proxyPort: number, signal: AbortSignal) => Promise<RemoteReachabilityResult>;
   pickPorts?: () => Promise<RuntimePorts>;
   disableTelemetryLoop?: boolean;
+  onTunnelLost?: (reason: string) => void;
 }
 
 export function formatKernelError(raw: string): string {
@@ -165,6 +166,7 @@ export class SingBoxManager {
   private telemetryTimer: NodeJS.Timeout | null = null;
   private prevTrafficBytes = { down: 0, up: 0 };
   private onTelemetry: (snap: TelemetrySnapshot) => void;
+  private onTunnelLostCb?: (reason: string) => void;
 
   constructor(
     binDir: string,
@@ -177,6 +179,11 @@ export class SingBoxManager {
     this.deps = deps;
     this.proxyGuard = deps.proxyGuard ?? new WinProxyGuard(userDataDir);
     this.onTelemetry = onTelemetry;
+    this.onTunnelLostCb = deps.onTunnelLost;
+  }
+
+  setOnTunnelLost(cb: (reason: string) => void): void {
+    this.onTunnelLostCb = cb;
   }
 
   getSingBoxPath(): string {
@@ -490,6 +497,9 @@ export class SingBoxManager {
       this.status = 'disconnected';
 
       if (wasConnected || wasConnecting) {
+        if (wasConnected) {
+          this.onTunnelLostCb?.('crash');
+        }
         const baseMsg = stderrTail || `sing-box 意外退出 (code=${code ?? 'null'}, signal=${signal ?? 'none'})`;
         if (wasConnected && this.killSwitchEnabled && req.takeoverMode === 'system-proxy') {
           // Keep system proxy pointing at dead local port to block proxy-aware apps from plaintext fallback
@@ -499,6 +509,10 @@ export class SingBoxManager {
         } else if (wasConnected && req.takeoverMode === 'tun') {
           this.killSwitchTripped = false;
           this.lastError = `${baseMsg}（TUN 进程已退出：strict_route 随内核终止而失效，无独立系统防火墙阻断）`;
+          this.emit(0, 0);
+        } else if (wasConnected && req.takeoverMode === 'isolated') {
+          this.killSwitchTripped = false;
+          this.lastError = `${baseMsg}（应用仓隔离隧道已断开：已同步触发受保护客户端断线急停）`;
           this.emit(0, 0);
         } else {
           this.lastError = baseMsg;
@@ -604,8 +618,12 @@ export class SingBoxManager {
   }
 
   async disconnect(): Promise<ProxyRestoreResult> {
+    const wasConnected = this.status === 'connected';
     this.sessionId++;
     this.abortInFlightAttempt();
+    if (wasConnected) {
+      this.onTunnelLostCb?.('disconnect');
+    }
     await this.stopProcessOnly();
     this.cleanupLegacyTempConfigs();
     const restoreRes = await this.proxyGuard.disableSystemProxy();
@@ -730,8 +748,12 @@ export class SingBoxManager {
       clearInterval(this.telemetryTimer);
       this.telemetryTimer = null;
     }
+    const wasConnected = this.status === 'connected';
     this.sessionId++;
     this.abortInFlightAttempt();
+    if (wasConnected) {
+      this.onTunnelLostCb?.('shutdown');
+    }
     await this.stopProcessOnly();
     this.cleanupLegacyTempConfigs();
     await this.proxyGuard.disableSystemProxy();

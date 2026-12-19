@@ -17,6 +17,7 @@ interface TitleBarProps {
   onOpenImport: () => void;
   capabilities: CoreCapabilities;
   nodeCount: number;
+  vaultAppCount?: number;
 }
 
 export const TitleBar: React.FC<TitleBarProps> = ({
@@ -34,7 +35,8 @@ export const TitleBar: React.FC<TitleBarProps> = ({
   onOpenCmdk,
   onOpenImport,
   capabilities,
-  nodeCount
+  nodeCount,
+  vaultAppCount = 0
 }) => {
   const maskedIp = ipMasked ? activeIp.split('.').slice(0, 2).join('.') + '.•••.•••' : activeIp;
   const dotColor =
@@ -53,6 +55,7 @@ export const TitleBar: React.FC<TitleBarProps> = ({
   const tabs: Array<{ id: NavTab; label: string; count?: number }> = [
     { id: 'overview', label: '连接中枢' },
     { id: 'nodes', label: '全球节点', count: nodeCount },
+    { id: 'vault', label: '应用保险箱', count: vaultAppCount },
     { id: 'security', label: '安全与自控' },
     { id: 'diagnostics', label: '链路诊断' }
   ];

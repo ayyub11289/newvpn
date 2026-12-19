@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { AutoPilotRule, SecurityToggle, SplitAppRule, VaultState } from '../types';
+import { AutoPilotRule, ProtectedAppItem, SecurityToggle, SplitAppRule, VaultState } from '../types';
 import { restrictFilePermissions } from './secretRedactor';
 
 export interface VaultCryptoProvider {
@@ -48,6 +48,7 @@ const DEFAULT_VAULT: VaultState = {
   security: DEFAULT_VAULT_SECURITY,
   autopilot: DEFAULT_VAULT_AUTOPILOT,
   splitApps: DEFAULT_VAULT_SPLIT_APPS,
+  protectedApps: [],
   encryptedAtRest: false
 };
 
@@ -118,6 +119,37 @@ function normalizeSplitApps(saved: unknown): SplitAppRule[] {
     }
   }
   return valid.length > 0 ? valid : DEFAULT_VAULT_SPLIT_APPS.map((a) => ({ ...a, executables: [...a.executables] }));
+}
+
+function normalizeProtectedApps(saved: unknown): ProtectedAppItem[] {
+  if (!Array.isArray(saved)) return [];
+  const valid: ProtectedAppItem[] = [];
+  for (const item of saved) {
+    if (!item || typeof item !== 'object') continue;
+    const rec = item as Partial<ProtectedAppItem>;
+    if (typeof rec.id === 'string' && typeof rec.name === 'string' && typeof rec.exePath === 'string' && typeof rec.exeName === 'string') {
+      valid.push({
+        id: rec.id,
+        name: rec.name,
+        exePath: rec.exePath,
+        exeName: rec.exeName,
+        args: typeof rec.args === 'string' ? rec.args : undefined,
+        targetUrl: typeof rec.targetUrl === 'string' ? rec.targetUrl : undefined,
+        kind:
+          rec.kind === 'electron-client' ||
+          rec.kind === 'isolated-browser' ||
+          rec.kind === 'ai-terminal' ||
+          rec.kind === 'custom-exe'
+            ? rec.kind
+            : 'custom-exe',
+        pinnedNodeId: typeof rec.pinnedNodeId === 'string' ? rec.pinnedNodeId : null,
+        blockRestrictedRegions: rec.blockRestrictedRegions !== false,
+        guardWhenLocked: rec.guardWhenLocked !== false,
+        killOnDisconnect: rec.killOnDisconnect !== false
+      });
+    }
+  }
+  return valid;
 }
 
 /**
@@ -197,15 +229,22 @@ export class SecureVault {
           ? parsed.routingMode
           : 'rule';
 
+      const takeoverMode =
+        parsed.takeoverMode === 'tun' || parsed.takeoverMode === 'isolated' || parsed.takeoverMode === 'system-proxy'
+          ? parsed.takeoverMode
+          : 'system-proxy';
+
       const loaded: VaultState = {
         ...DEFAULT_VAULT,
         ...parsed,
         routingMode,
+        takeoverMode,
         customNodes: Array.isArray(parsed.customNodes) ? parsed.customNodes : [],
         subscriptions: Array.isArray(parsed.subscriptions) ? parsed.subscriptions : [],
         security: mergeToggleList(DEFAULT_VAULT_SECURITY, parsed.security),
         autopilot: mergeToggleList(DEFAULT_VAULT_AUTOPILOT, parsed.autopilot),
         splitApps: normalizeSplitApps(parsed.splitApps),
+        protectedApps: normalizeProtectedApps(parsed.protectedApps),
         encryptedAtRest: canEnc,
         storageWarning: canEnc
           ? undefined

@@ -206,6 +206,8 @@ export const PowerDial: React.FC<PowerDialProps> = ({
                 ? `流量经 ${entryNode.country} 入口中转至 ${activeNode.city}（远端实测可达）`
                 : takeoverMode === 'tun'
                 ? `虚拟网卡 (Ethernet-Net0) 已接管 · ${ROUTING_META[routingMode].label}`
+                : takeoverMode === 'isolated'
+                ? `双 VPN 共存隔离端口 127.0.0.1:${mixedPort} 已就绪（仅保护保险箱客户端）`
                 : `系统代理 127.0.0.1:${mixedPort} 已接管 · ${ROUTING_META[routingMode].label}`
               : status === 'connecting'
               ? stepText
@@ -303,28 +305,42 @@ export const PowerDial: React.FC<PowerDialProps> = ({
               </button>
             )}
           </div>
-          <div className="grid grid-cols-2 p-1 rounded-xl glass-well gap-1">
+          <div className="grid grid-cols-3 p-1 rounded-xl glass-well gap-1">
             <button
               type="button"
               onClick={() => onChangeTakeover('system-proxy')}
-              className={`py-1.5 rounded-lg text-[12.5px] font-medium transition cursor-pointer ${
+              className={`py-1.5 rounded-lg text-[12px] font-medium transition cursor-pointer ${
                 takeoverMode === 'system-proxy'
                   ? 'glass-surface text-[var(--foreground)] font-semibold'
                   : 'text-[var(--muted-foreground)] hover:text-[var(--foreground)]'
               }`}
+              title="接管 Windows 系统代理（免管理员权限）"
             >
-              系统代理 (免提权)
+              系统代理
+            </button>
+            <button
+              type="button"
+              onClick={() => onChangeTakeover('isolated')}
+              className={`py-1.5 rounded-lg text-[12px] font-medium transition cursor-pointer ${
+                takeoverMode === 'isolated'
+                  ? 'glass-surface text-[var(--foreground)] font-semibold'
+                  : 'text-[var(--muted-foreground)] hover:text-[var(--foreground)]'
+              }`}
+              title="不改系统代理、不抢网卡，与本机其他 VPN 零冲突共存，仅应用保险箱客户端走 VEIL"
+            >
+              仅应用仓
             </button>
             <button
               type="button"
               onClick={() => onChangeTakeover('tun')}
-              className={`py-1.5 rounded-lg text-[12.5px] font-medium transition cursor-pointer ${
+              className={`py-1.5 rounded-lg text-[12px] font-medium transition cursor-pointer ${
                 takeoverMode === 'tun'
                   ? 'glass-surface text-[var(--foreground)] font-semibold'
                   : 'text-[var(--muted-foreground)] hover:text-[var(--foreground)]'
               }`}
+              title="Wintun 全局三层虚拟网卡（需管理员权限）"
             >
-              TUN 虚拟网卡
+              TUN 网卡
             </button>
           </div>
         </div>

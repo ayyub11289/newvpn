@@ -1,8 +1,15 @@
-# VEIL VPN — Windows 11 Desktop Client (v1.3.0)
+# VEIL VPN — Windows 11 Desktop Client (v1.4.0)
 
-A Windows 11 desktop VPN & proxy client featuring an optical frosted-glass interface, interactive 3D orthographic dot-matrix globe with camera fly-to, tactile hardware acoustics, system tray floating widget, and a pinned `sing-box 1.14.4` + `Wintun 0.14.1` core architecture.
+A Windows 11 desktop VPN & proxy client featuring an optical frosted-glass interface, interactive 3D orthographic dot-matrix globe with camera fly-to, tactile hardware acoustics, system tray floating widget, **Protected App Vault & Dual-VPN Isolation Mode**, and a pinned `sing-box 1.14.4` + `Wintun 0.14.1` core architecture.
 
-## Key Capabilities in v1.3.0
+## Key Capabilities in v1.4.0
+
+- **Protected App Vault & Anti-Ban Process Guard (`应用保险箱`)**:
+  - Lock desktop clients (such as `Claude.exe`, `Cursor.exe`), isolated browser sandboxes (Edge / Chrome with clean cookie profile, WebRTC non-proxied UDP disabled, and forced remote DNS), and encrypted PowerShell AI terminals inside VEIL VPN.
+  - **No-VPN / No-Launch Guard**: Intercepts and terminates guarded standalone clients if opened from the desktop while VEIL is disconnected, connected to a restricted region (e.g. `HK`), or bypassed outside the App Vault.
+  - **Millisecond Disconnect Emergency Stop**: Automatically closes protected clients and isolated browser/terminal sessions the instant the VPN tunnel disconnects or crashes, preventing plaintext fallback IP leaks.
+- **Dual-VPN Zero-Conflict Coexistence (`仅应用仓隔离模式 / isolated`)**:
+  - Runs VEIL on an isolated local encrypted port (auto-avoiding port 7890 conflicts) **without** modifying Windows System Proxy registry settings or global NIC routes — allowing another daily VPN to run simultaneously on the host PC with zero interference.
 
 - **3-Mode Intelligent Routing (`Rule / Global / Direct`)**:
   - **智能分流 (`rule`)**: Splits mainland China domains & private LAN directly while routing international & AI developer domains through the active encrypted tunnel with split DoH DNS (`223.5.5.5` direct / `1.1.1.1` via proxy).

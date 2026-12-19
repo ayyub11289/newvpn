@@ -1,10 +1,12 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AppVaultRuntimeState,
   AutoPilotRule,
   CoreCapabilities,
   LeakAuditItem,
   MapProjection,
   NavTab,
+  ProtectedAppItem,
   ProtocolMode,
   RoutingMode,
   SecurityToggle,
@@ -28,6 +30,7 @@ import { TelemetrySpline } from './components/TelemetrySpline';
 import { CommandItem, CommandPalette } from './components/CommandPalette';
 import { SubscriptionModal } from './components/SubscriptionModal';
 import { NodesView } from './views/NodesView';
+import { AppVaultView } from './views/AppVaultView';
 import { SecurityView } from './views/SecurityView';
 import { DiagnosticsView } from './views/DiagnosticsView';
 
@@ -84,6 +87,12 @@ export const App: React.FC = () => {
   const [autopilot, setAutopilot] = useState<AutoPilotRule[]>(DEFAULT_AUTOPILOT);
   const [security, setSecurity] = useState<SecurityToggle[]>(DEFAULT_SECURITY);
   const [splitApps, setSplitApps] = useState<SplitAppRule[]>(DEFAULT_SPLIT_APPS);
+  const [protectedApps, setProtectedApps] = useState<ProtectedAppItem[]>([]);
+  const [vaultRuntime, setVaultRuntime] = useState<AppVaultRuntimeState>({
+    runningAppIds: [],
+    guardActive: false
+  });
+  const [launchingAppId, setLaunchingAppId] = useState<string | null>(null);
 
   const [capabilities, setCapabilities] = useState<CoreCapabilities>({
     hasSingBox: false,
@@ -96,7 +105,7 @@ export const App: React.FC = () => {
 
   const [updateState, setUpdateState] = useState<UpdateState>({
     status: 'idle',
-    currentVersion: '1.3.0',
+    currentVersion: '1.4.0',
     latestVersion: null,
     releaseUrl: 'https://github.com/ayyub11289/newvpn/releases',
     progress: 0,
@@ -162,16 +171,18 @@ export const App: React.FC = () => {
   // Load encrypted DPAPI vault & migrate any legacy plaintext localStorage data once
   const refreshSystemState = useCallback(async () => {
     if (!window.veilAPI) return;
-    const [cap, auto, upd, vault] = await Promise.all([
+    const [cap, auto, upd, vault, appRt] = await Promise.all([
       window.veilAPI.getCapabilities(),
       window.veilAPI.getAutoStart(),
       window.veilAPI.getUpdateState(),
-      window.veilAPI.getVault()
+      window.veilAPI.getVault(),
+      window.veilAPI.getAppVaultRuntime()
     ]);
 
     setCapabilities(cap);
     setAutoStart(auto);
     setUpdateState(upd);
+    setVaultRuntime(appRt);
     setEncryptedVault(vault.encryptedAtRest);
     setVaultWarning(vault.storageWarning);
 
@@ -219,6 +230,7 @@ export const App: React.FC = () => {
     if (vault.security?.length) setSecurity(vault.security);
     if (vault.autopilot?.length) setAutopilot(vault.autopilot);
     if (vault.splitApps?.length) setSplitApps(vault.splitApps);
+    if (Array.isArray(vault.protectedApps)) setProtectedApps(vault.protectedApps);
   }, []);
 
   useEffect(() => {
@@ -242,6 +254,14 @@ export const App: React.FC = () => {
       if (v.security?.length) setSecurity(v.security);
       if (v.autopilot?.length) setAutopilot(v.autopilot);
       if (v.splitApps?.length) setSplitApps(v.splitApps);
+      if (Array.isArray(v.protectedApps)) setProtectedApps(v.protectedApps);
+    });
+  }, []);
+
+  useEffect(() => {
+    if (!window.veilAPI) return;
+    return window.veilAPI.onAppVaultRuntime((rt) => {
+      setVaultRuntime(rt);
     });
   }, []);
 
@@ -400,6 +420,10 @@ export const App: React.FC = () => {
   useEffect(() => {
     if (!window.veilAPI) return;
     return window.veilAPI.onQuickAction((action) => {
+      if (action.startsWith('vault-alert:')) {
+        showToast(action.slice('vault-alert:'.length));
+        return;
+      }
       if (action === 'system-suspend') {
         wasConnectedBeforeSleepRef.current = prevStatusRef.current === 'connected';
       } else if (action === 'system-resume') {
@@ -709,10 +733,23 @@ export const App: React.FC = () => {
         run: () => void handleSelectBestNodeAndConnect()
       },
       {
-        id: 'open-import',
-        label: '订阅管理 / 导入 Clash / WireGuard 配置',
-        hint: 'Import',
-        run: () => setImportOpen(true)
+        id: 'open-vault',
+        label: `打开应用保险箱 (${protectedApps.length} 个受保护客户端)`,
+        hint: 'App Vault',
+        run: () => setTab('vault')
+      },
+      {
+        id: 'isolated-mode',
+        label: '切换为「仅应用仓 (双VPN零冲突共存)」模式',
+        hint: 'Dual VPN',
+        run: () => {
+          setTakeoverMode('isolated');
+          void window.veilAPI?.updateVault({ takeoverMode: 'isolated' });
+          if (status === 'connected' && activeNode) {
+            void connectWithNode(activeNode, { takeoverMode: 'isolated' });
+          }
+          showToast('已切换为仅应用仓隔离模式：不干涉本机其他 VPN');
+        }
       },
       {
         id: 'refresh-subs',
@@ -786,6 +823,7 @@ export const App: React.FC = () => {
     [
       status,
       subscriptions.length,
+      protectedApps.length,
       routingMode,
       updateState.currentVersion,
       multiHop,
@@ -870,6 +908,7 @@ export const App: React.FC = () => {
             }}
             capabilities={capabilities}
             nodeCount={nodes.length}
+            vaultAppCount={protectedApps.length}
           />
         </div>
       </div>
@@ -1053,6 +1092,78 @@ export const App: React.FC = () => {
               onRefreshAllSubs={() => void handleRefreshAllSubs()}
               onOpenImport={() => setImportOpen(true)}
               getEffectivePing={getEffectivePing}
+            />
+          )}
+
+          {tab === 'vault' && (
+            <AppVaultView
+              apps={protectedApps}
+              nodes={nodes}
+              status={status}
+              takeoverMode={takeoverMode}
+              mixedPort={mixedPort}
+              activeIp={activeIp}
+              runtime={vaultRuntime}
+              launchingAppId={launchingAppId}
+              onChangeTakeover={(m) => {
+                soundEngine.playTick(920);
+                setTakeoverMode(m);
+                void window.veilAPI?.updateVault({ takeoverMode: m });
+                if (status === 'connected' && activeNode) {
+                  void connectWithNode(activeNode, { takeoverMode: m });
+                }
+                showToast(
+                  m === 'isolated'
+                    ? '已开启双 VPN 共存隔离模式：不修改系统代理，仅保护保险箱客户端'
+                    : m === 'tun'
+                    ? '已切换为 TUN 虚拟网卡模式'
+                    : '已切换为 Windows 系统代理模式'
+                );
+              }}
+              onAddApp={(appSpec) => {
+                soundEngine.playConnected();
+                const newApp: ProtectedAppItem = {
+                  ...appSpec,
+                  id: `papp_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`
+                };
+                const next = [newApp, ...protectedApps];
+                setProtectedApps(next);
+                void window.veilAPI?.updateVault({ protectedApps: next });
+                showToast(`已将「${newApp.name}」锁入 VEIL 应用保险箱`);
+              }}
+              onUpdateApp={(id, patch) => {
+                soundEngine.playTick(900);
+                const next = protectedApps.map((a) => (a.id === id ? { ...a, ...patch } : a));
+                setProtectedApps(next);
+                void window.veilAPI?.updateVault({ protectedApps: next });
+              }}
+              onRemoveApp={(id) => {
+                soundEngine.playTick(760);
+                void window.veilAPI?.stopProtectedApp(id);
+                const next = protectedApps.filter((a) => a.id !== id);
+                setProtectedApps(next);
+                void window.veilAPI?.updateVault({ protectedApps: next });
+                showToast('已将该应用移出保险箱');
+              }}
+              onLaunchApp={async (id) => {
+                if (!window.veilAPI) return;
+                soundEngine.playStep(0);
+                setLaunchingAppId(id);
+                try {
+                  const res = await window.veilAPI.launchProtectedApp(id);
+                  if (res.ok) soundEngine.playConnected();
+                  showToast(res.message);
+                } finally {
+                  setLaunchingAppId(null);
+                }
+              }}
+              onStopApp={async (id) => {
+                if (!window.veilAPI) return;
+                soundEngine.playDisconnect();
+                await window.veilAPI.stopProtectedApp(id);
+                showToast('已紧急关闭该受保护客户端');
+              }}
+              onOpenImport={() => setImportOpen(true)}
             />
           )}
 

@@ -23,6 +23,7 @@ export const TrayPopoverView: React.FC = () => {
     security: DEFAULT_SECURITY,
     autopilot: DEFAULT_AUTOPILOT,
     splitApps: DEFAULT_SPLIT_APPS,
+    protectedApps: [],
     encryptedAtRest: true
   });
 
@@ -269,6 +270,27 @@ export const TrayPopoverView: React.FC = () => {
             </div>
           )}
         </div>
+
+        {vault.protectedApps && vault.protectedApps.length > 0 && (
+          <div className="flex flex-col gap-1">
+            <span className="text-[11.5px] text-[var(--muted-foreground)]">保险箱客户端安全启动</span>
+            <div className="flex flex-wrap gap-1.5">
+              {vault.protectedApps.slice(0, 2).map((app) => (
+                <button
+                  key={app.id}
+                  type="button"
+                  onClick={() => {
+                    soundEngine.playTick(980);
+                    void window.veilAPI?.launchProtectedApp(app.id);
+                  }}
+                  className="flex-1 px-2.5 py-1.5 rounded-xl glass-surface text-xs font-semibold text-[var(--foreground)] hover:opacity-90 truncate cursor-pointer"
+                >
+                  🚀 {app.name}
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
 
         <button
           type="button"

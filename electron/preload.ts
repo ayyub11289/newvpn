@@ -1,9 +1,12 @@
 import { contextBridge, ipcRenderer } from 'electron';
 import {
+  AppVaultRuntimeState,
   ConnectRequest,
   CoreCapabilities,
   ImportResult,
+  LaunchAppResult,
   LeakAuditItem,
+  ProtectedAppCandidate,
   TakeoverMode,
   TelemetrySnapshot,
   UpdateState,
@@ -36,6 +39,21 @@ const veilAPI = {
   installUpdate: (): Promise<void> => ipcRenderer.invoke('app:install-update'),
   windowControl: (action: 'minimize' | 'maximize' | 'hide-to-tray' | 'show-main'): Promise<void> =>
     ipcRenderer.invoke('window:control', action),
+  scanProtectedAppCandidates: (): Promise<ProtectedAppCandidate[]> =>
+    ipcRenderer.invoke('appvault:scan-candidates'),
+  pickProtectedAppExe: (): Promise<{ exePath: string; exeName: string; name: string } | null> =>
+    ipcRenderer.invoke('appvault:pick-exe'),
+  getAppVaultRuntime: (): Promise<AppVaultRuntimeState> =>
+    ipcRenderer.invoke('appvault:get-runtime'),
+  launchProtectedApp: (appId: string): Promise<LaunchAppResult> =>
+    ipcRenderer.invoke('appvault:launch', appId),
+  stopProtectedApp: (appId: string): Promise<void> =>
+    ipcRenderer.invoke('appvault:stop', appId),
+  onAppVaultRuntime: (cb: (state: AppVaultRuntimeState) => void): (() => void) => {
+    const handler = (_e: Electron.IpcRendererEvent, st: AppVaultRuntimeState) => cb(st);
+    ipcRenderer.on('appvault:runtime', handler);
+    return () => ipcRenderer.removeListener('appvault:runtime', handler);
+  },
   onTelemetry: (cb: (snap: TelemetrySnapshot) => void): (() => void) => {
     const handler = (_e: Electron.IpcRendererEvent, snap: TelemetrySnapshot) => cb(snap);
     ipcRenderer.on('tunnel:telemetry', handler);
