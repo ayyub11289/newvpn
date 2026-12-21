@@ -34,6 +34,7 @@ export interface ProtectedAppCandidate {
 
 export interface AppVaultRuntimeState {
   runningAppIds: string[];
+  unprotectedRunningAppIds: string[];
   guardActive: boolean;
   lastInterceptedMsg?: string;
   lastInterceptedAt?: string;
@@ -158,6 +159,7 @@ export interface TelemetrySnapshot {
   netShieldRuleCount: number;
   activeIp: string;
   activePing: number;
+  activeJitter: number;
   activeNodeId: string;
   mixedPort: number;
   socksPort: number;

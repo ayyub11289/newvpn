@@ -7,7 +7,6 @@ import {
   ipcMain,
   Menu,
   nativeImage,
-  Notification,
   powerMonitor,
   screen,
   shell,
@@ -19,12 +18,27 @@ import path from 'node:path';
 import zlib from 'node:zlib';
 import { SingBoxManager } from './core/singboxManager';
 import { fetchSubscriptionFromUrl, parseSubscriptionContent } from './core/subscriptionParser';
-import { measureTcpPing, runRealLeakAudit } from './core/leakAuditor';
+import { measureNodesRealLatency, measureTcpPing, runRealLeakAudit } from './core/leakAuditor';
 import { AppUpdaterController } from './core/updater';
 import { SecureVault } from './core/secureVault';
 import { redactSecrets } from './core/secretRedactor';
-import { AppVaultManager, isRestrictedAiNode, resolveDroppedAppFile, scanInstalledAppCandidates } from './core/appVaultManager';
-import { AppVaultRuntimeState, ConnectRequest, TakeoverMode, TelemetrySnapshot, TunnelStatus, UpdateState, VaultState } from './types';
+import {
+  AppVaultManager,
+  isRestrictedAiNode,
+  resolveDroppedAppFile,
+  scanDesktopShortcuts,
+  scanInstalledAppCandidates
+} from './core/appVaultManager';
+import {
+  AppVaultRuntimeState,
+  ConnectRequest,
+  TakeoverMode,
+  TelemetrySnapshot,
+  TunnelStatus,
+  UpdateState,
+  VaultState,
+  VpnNode
+} from './types';
 
 let mainWindow: BrowserWindow | null = null;
 let trayWindow: BrowserWindow | null = null;
@@ -291,16 +305,8 @@ function broadcastAppVaultRuntime(state: AppVaultRuntimeState): void {
 }
 
 function notifyVaultInterception(msg: string): void {
+  // Quiet in-app notification ONLY — NEVER spam Windows 11 Action Center / bottom-right OS popups!
   mainWindow?.webContents.send('app:quick-action', `vault-alert:${msg}`);
-  try {
-    if (Notification.isSupported()) {
-      new Notification({ title: 'VEIL 应用保险箱防泄露拦截', body: msg }).show();
-    } else if (tray && process.platform === 'win32') {
-      tray.displayBalloon({ title: 'VEIL 应用保险箱防泄露拦截', content: msg, iconType: 'warning' });
-    }
-  } catch {
-    // ignore OS notification errors
-  }
 }
 
 function registerIpc(): void {
@@ -381,6 +387,10 @@ function registerIpc(): void {
     return measureTcpPing(host, port || 443);
   });
 
+  ipcMain.handle('diag:ping-nodes-real', async (_e, nodes: VpnNode[]) => {
+    return measureNodesRealLatency(nodes, manager!.getSingBoxPath(), 5200);
+  });
+
   ipcMain.handle('core:open-bin-dir', async () => {
     const dir = getBinDir();
     fs.mkdirSync(dir, { recursive: true });
@@ -456,6 +466,10 @@ function registerIpc(): void {
     return scanInstalledAppCandidates();
   });
 
+  ipcMain.handle('appvault:scan-desktop', () => {
+    return scanDesktopShortcuts((lnk) => shell.readShortcutLink(lnk));
+  });
+
   ipcMain.handle('appvault:pick-exe', async () => {
     const res = await dialog.showOpenDialog(mainWindow!, {
       title: '选择要放入 VEIL 保险箱保护的客户端程序 (.exe)',
@@ -500,9 +514,19 @@ function registerIpc(): void {
       };
     }
 
+    // Auto-correct non-admin TUN mode to Dual-VPN Isolated mode so launching from App Vault never gets stuck!
+    const cap = await manager!.getCapabilities();
+    let effectiveTakeover = v.takeoverMode;
+    if (effectiveTakeover === 'tun' && !cap.isAdmin) {
+      effectiveTakeover = 'isolated';
+      const fixedVault = vault!.update({ takeoverMode: 'isolated' });
+      broadcastVault(fixedVault);
+    }
+
     const needAutoConnect =
       snap.status !== 'connected' ||
       snap.engineMode !== 'live' ||
+      v.takeoverMode !== effectiveTakeover ||
       (pinnedNode && snap.activeNodeId !== pinnedNode.id) ||
       (targetApp.blockRestrictedRegions && isRestrictedAiNode(curNode));
 
@@ -534,7 +558,7 @@ function registerIpc(): void {
         }
       }
 
-      const nextVault = vault!.update({ activeNodeId: chosenNode.id });
+      const nextVault = vault!.update({ activeNodeId: chosenNode.id, takeoverMode: effectiveTakeover });
       broadcastVault(nextVault);
 
       const entryNode = v.entryNodeId ? v.customNodes.find((n) => n.id === v.entryNodeId) : undefined;
@@ -544,7 +568,7 @@ function registerIpc(): void {
         multiHop: v.multiHop,
         protocol: v.protocol,
         routingMode: v.routingMode,
-        takeoverMode: v.takeoverMode,
+        takeoverMode: effectiveTakeover,
         security: v.security,
         autopilot: v.autopilot,
         splitApps: v.splitApps

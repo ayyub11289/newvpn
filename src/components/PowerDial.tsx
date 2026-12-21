@@ -273,7 +273,7 @@ export const PowerDial: React.FC<PowerDialProps> = ({
                     {activeNode.country} · {activeNode.city}
                   </div>
                   <div className="text-[11.5px] font-mono tabular-nums text-[var(--muted-foreground)] truncate mt-0.5">
-                    {activeNode.host} · {effectivePing < 0 ? '超时' : `${effectivePing} ms`}
+                    {activeNode.host} · {effectivePing < 0 ? '超时' : effectivePing === 0 ? '未测速' : `${effectivePing} ms`}
                   </div>
                 </div>
               </div>

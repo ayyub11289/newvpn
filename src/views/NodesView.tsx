@@ -7,6 +7,7 @@ interface NodesViewProps {
   status: TunnelStatus;
   subscriptionCount: number;
   refreshingAllSubs: boolean;
+  pingTesting?: boolean;
   onSelectNode: (id: string) => void;
   onSelectFastest: () => void;
   onToggleFav: (id: string) => void;
@@ -23,6 +24,7 @@ export const NodesView: React.FC<NodesViewProps> = ({
   status,
   subscriptionCount,
   refreshingAllSubs,
+  pingTesting = false,
   onSelectNode,
   onSelectFastest,
   onToggleFav,
@@ -88,18 +90,20 @@ export const NodesView: React.FC<NodesViewProps> = ({
             {nodes.length > 1 && (
               <button
                 type="button"
+                disabled={pingTesting}
                 onClick={onSelectFastest}
-                className="px-3 py-1.5 rounded-xl glass-well text-xs font-semibold text-[var(--success)] hover:opacity-90 transition cursor-pointer"
+                className="px-3 py-1.5 rounded-xl glass-well text-xs font-semibold text-[var(--success)] hover:opacity-90 disabled:opacity-50 transition cursor-pointer"
               >
-                ⚡ 优选最快连接
+                {pingTesting ? '真协议测速中...' : '⚡ 优选最快连接'}
               </button>
             )}
             <button
               type="button"
+              disabled={pingTesting}
               onClick={onPingAll}
-              className="px-3 py-1.5 rounded-xl glass-well text-xs font-medium hover:opacity-90 transition cursor-pointer"
+              className="px-3 py-1.5 rounded-xl glass-well text-xs font-medium hover:opacity-90 disabled:opacity-50 transition cursor-pointer"
             >
-              实测 TCP 延迟
+              {pingTesting ? '穿透测速中...' : '实测真协议延迟'}
             </button>
             <button
               type="button"
@@ -143,9 +147,11 @@ export const NodesView: React.FC<NodesViewProps> = ({
               const pingColor =
                 ping < 0
                   ? 'var(--error)'
-                  : ping < 60
+                  : ping === 0
+                  ? 'var(--muted-foreground)'
+                  : ping < 120
                   ? 'var(--success)'
-                  : ping < 175
+                  : ping < 260
                   ? 'var(--warning)'
                   : 'var(--muted-foreground)';
               return (
@@ -193,7 +199,7 @@ export const NodesView: React.FC<NodesViewProps> = ({
 
                   <div className="flex items-center justify-between gap-2 text-xs">
                     <span className="font-mono tabular-nums font-medium" style={{ color: pingColor }}>
-                      {ping < 0 ? '超时' : `${ping} ms`}
+                      {ping < 0 ? '超时' : ping === 0 ? '未测速' : `${ping} ms`}
                     </span>
                     <span className="px-1.5 py-0.5 rounded-md glass-surface text-xs font-mono text-[var(--muted-foreground)]">
                       {n.protocolType.toUpperCase()}

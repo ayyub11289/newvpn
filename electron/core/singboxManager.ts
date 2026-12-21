@@ -14,6 +14,7 @@ import {
 import {
   measureTcpPing,
   probeDirectPublicIp,
+  probeHttps204ViaProxy,
   RemoteReachabilityResult,
   runProxyThroughputStream,
   verifyRemoteReachabilityViaProxy
@@ -145,6 +146,7 @@ export class SingBoxManager {
   private directIp = '本地直连';
   private activeIp = '本地直连';
   private activePing = 0;
+  private activeJitter = 0;
   private uptimeSeconds = 0;
   private totalGB = 0;
   private blockedCount = 0;
@@ -228,6 +230,7 @@ export class SingBoxManager {
       netShieldRuleCount: this.netShieldEnabled ? NETSHIELD_BLOCKED_DOMAINS.length : 0,
       activeIp: this.status === 'connected' ? this.activeIp : this.directIp,
       activePing: this.activePing,
+      activeJitter: this.activeJitter,
       activeNodeId: this.activeNodeId,
       mixedPort: this.activePorts.mixedPort,
       socksPort: this.activePorts.socksPort,
@@ -363,7 +366,8 @@ export class SingBoxManager {
     this.lastError = undefined;
     this.activeNodeId = req.node.id;
     this.activeIp = req.node.ip || req.node.host;
-    this.activePing = req.node.ping;
+    this.activePing = req.node.ping > 0 ? req.node.ping : 0;
+    this.activeJitter = 0;
     this.prevTrafficBytes = { down: 0, up: 0 };
     this.seenRejectedConnIds.clear();
 
@@ -578,6 +582,7 @@ export class SingBoxManager {
     }
     if (remoteRes.latencyMs) {
       this.activePing = remoteRes.latencyMs;
+      this.activeJitter = 0;
     }
 
     // Step 3: Apply Windows System Proxy (serialized & abort-aware, with automatic rollback on any partial write failure)
@@ -712,12 +717,35 @@ export class SingBoxManager {
 
   private startTelemetryLoop(): void {
     let wifiTick = 0;
+    let rttProbing = false;
     this.telemetryTimer = setInterval(async () => {
       wifiTick++;
       if (wifiTick % 12 === 1) {
         const wifi = await inspectWindowsWifi();
         this.wifiSsid = wifi.ssid;
         this.wifiOpen = wifi.isOpen;
+      }
+
+      // Periodically refresh real tunnel RTT & jitter every 15s while connected
+      if (
+        this.status === 'connected' &&
+        this.engineMode === 'live' &&
+        !this.speedTesting &&
+        !rttProbing &&
+        wifiTick % 15 === 8
+      ) {
+        rttProbing = true;
+        void probeHttps204ViaProxy(this.activePorts.mixedPort, 'www.gstatic.com', '/generate_204', 4000)
+          .then((res) => {
+            if (res.ok && typeof res.latencyMs === 'number' && this.status === 'connected') {
+              const prev = this.activePing;
+              this.activeJitter = prev > 0 ? Math.abs(res.latencyMs - prev) : 0;
+              this.activePing = res.latencyMs;
+            }
+          })
+          .finally(() => {
+            rttProbing = false;
+          });
       }
 
       let down = 0;

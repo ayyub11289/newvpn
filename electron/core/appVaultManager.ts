@@ -33,8 +33,28 @@ const SHARED_SYSTEM_BINARIES = new Set([
   'pwsh.exe',
   'cmd.exe',
   'wt.exe',
-  'explorer.exe'
+  'explorer.exe',
+  'chrome_proxy.exe'
 ]);
+
+const SELF_BINARIES = new Set(['veil vpn.exe', 'veil-vpn.exe']);
+
+/**
+ * Parent Electron runtime environment variables that MUST be stripped before spawning
+ * another Electron/Chromium app (such as Antigravity, Claude Desktop, or Cursor),
+ * otherwise the child Electron app collides with VEIL's Crashpad pipe and fails to open!
+ */
+const ELECTRON_INTERNAL_ENV_KEYS = [
+  'CHROME_CRASHPAD_PIPE_NAME',
+  'ELECTRON_RUN_AS_NODE',
+  'ELECTRON_NO_ASAR',
+  'ELECTRON_ENABLE_LOGGING',
+  'ELECTRON_ENABLE_STACK_DUMPING',
+  'ELECTRON_NO_ATTACH_CONSOLE',
+  'NODE_OPTIONS',
+  'ORIGINAL_XDG_CURRENT_DESKTOP',
+  'GDK_PIXBUF_MODULE_FILE'
+];
 
 export function isRestrictedAiNode(node: VpnNode | null | undefined): boolean {
   if (!node) return false;
@@ -51,8 +71,10 @@ export interface AppVaultManagerDeps {
   listRunningExeNames?: () => Promise<Set<string>>;
   killByPidTree?: (pid: number) => Promise<void>;
   killByImageName?: (exeName: string) => Promise<void>;
+  killUnderInstallDir?: (installDir: string) => Promise<void>;
   spawnApp?: (exePath: string, args: string[], env: NodeJS.ProcessEnv, cwd: string) => ChildProcess;
   fileExists?: (filePath: string) => boolean;
+  relaunchSettleMs?: number;
   disableGuardLoop?: boolean;
 }
 
@@ -99,7 +121,8 @@ async function defaultKillByPidTree(pid: number): Promise<void> {
 }
 
 async function defaultKillByImageName(exeName: string): Promise<void> {
-  if (!exeName || SHARED_SYSTEM_BINARIES.has(exeName.toLowerCase())) return;
+  const lower = exeName.trim().toLowerCase();
+  if (!lower || SHARED_SYSTEM_BINARIES.has(lower) || SELF_BINARIES.has(lower)) return;
   if (process.platform === 'win32') {
     try {
       await execFileAsync('taskkill.exe', ['/F', '/T', '/IM', exeName], {
@@ -112,15 +135,37 @@ async function defaultKillByImageName(exeName: string): Promise<void> {
   }
 }
 
+/**
+ * Terminates any lingering helper/backend child processes (e.g. `language_server_windows_x64.exe`
+ * inside Antigravity/Cursor's install directory) so a freshly launched client restarts its entire
+ * backend process tree with VEIL's proxy environment variables.
+ */
+async function defaultKillUnderInstallDir(installDir: string): Promise<void> {
+  if (process.platform !== 'win32' || !installDir || installDir.length < 10) return;
+  // Never run broad directory kill on Windows/Program Files root or shared browser folders
+  if (/\\windows\b|\\system32\b|\\google\\chrome\b|\\microsoft\\edge\b|\\veil vpn\b/i.test(installDir)) {
+    return;
+  }
+  try {
+    const escapedDir = installDir.replace(/'/g, "''");
+    const ps = `Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith('${escapedDir}', [System.StringComparison]::OrdinalIgnoreCase) } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }`;
+    await execFileAsync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', ps], {
+      windowsHide: true,
+      timeout: 4000
+    });
+  } catch {
+    // non-fatal best-effort cleanup
+  }
+}
+
 function defaultSpawnApp(exePath: string, args: string[], env: NodeJS.ProcessEnv, cwd: string): ChildProcess {
-  const child = spawn(exePath, args, {
+  return spawn(exePath, args, {
     cwd,
     env,
     windowsHide: false,
     detached: false,
     stdio: 'ignore'
   });
-  return child;
 }
 
 function splitArgsString(raw?: string): string[] {
@@ -135,7 +180,10 @@ function splitArgsString(raw?: string): string[] {
  * latest `app-*\App.exe` (or stub `App.exe`) binary so `--proxy-server` flags and ProcessGuard
  * attach directly to the real client executable instead of Squirrel's short-lived updater stub.
  */
-export function resolveSquirrelTarget(targetPath: string, shortcutArgs?: string): { exePath: string; exeName: string; args?: string } {
+export function resolveSquirrelTarget(
+  targetPath: string,
+  shortcutArgs?: string
+): { exePath: string; exeName: string; args?: string } {
   const base = path.basename(targetPath);
   if (base.toLowerCase() !== 'update.exe') {
     return { exePath: targetPath, exeName: base, args: shortcutArgs?.trim() || undefined };
@@ -146,7 +194,6 @@ export function resolveSquirrelTarget(targetPath: string, shortcutArgs?: string)
   const wantedExe = match ? (match[1] || match[2]).trim() : '';
 
   if (wantedExe) {
-    // Prefer latest `app-*` subdirectory executable so Electron receives `--proxy-server` flags directly
     try {
       if (fs.existsSync(rootDir)) {
         const appDirs = fs
@@ -186,7 +233,7 @@ export async function resolveDroppedAppFile(
 ): Promise<ResolvedDroppedApp> {
   const cleaned = droppedPath.trim().replace(/^"|"$/g, '');
   if (!cleaned) {
-    return { ok: false, message: '未获取到拖入的文件路径，请从桌面或资源管理器直接拖入快捷方式或 .exe 程序' };
+    return { ok: false, message: '未获取到拖入的文件路径，请直接拖入桌面快捷方式 (.lnk) 或使用左侧桌面图标点选' };
   }
   if (!fs.existsSync(cleaned)) {
     return { ok: false, message: `文件不存在：${cleaned}` };
@@ -197,6 +244,9 @@ export async function resolveDroppedAppFile(
 
   if (ext === '.exe' || ext === '.cmd' || ext === '.bat') {
     const resolved = resolveSquirrelTarget(cleaned);
+    if (SELF_BINARIES.has(resolved.exeName.toLowerCase())) {
+      return { ok: false, message: '无需将 VEIL VPN 自身放入应用保险箱' };
+    }
     return {
       ok: true,
       exePath: resolved.exePath,
@@ -249,6 +299,10 @@ export async function resolveDroppedAppFile(
     }
 
     const resolved = resolveSquirrelTarget(target, args);
+    if (SELF_BINARIES.has(resolved.exeName.toLowerCase())) {
+      return { ok: false, message: '无需将 VEIL VPN 自身放入应用保险箱' };
+    }
+
     return {
       ok: true,
       exePath: resolved.exePath,
@@ -264,6 +318,74 @@ export async function resolveDroppedAppFile(
   };
 }
 
+/**
+ * Scans the user's Desktop & Public Desktop shortcuts (`.lnk`) so users can add any desktop app
+ * in 1 click without opening a folder browser or fighting Windows drag-and-drop quirks.
+ */
+export function scanDesktopShortcuts(
+  readShortcutFn?: (lnkPath: string) => { target: string; args?: string } | null
+): ProtectedAppCandidate[] {
+  if (process.platform !== 'win32' || !readShortcutFn) return [];
+  const userProfile = process.env.USERPROFILE || '';
+  const publicDir = process.env.PUBLIC || 'C:\\Users\\Public';
+  const dirs = [path.join(userProfile, 'Desktop'), path.join(publicDir, 'Desktop')];
+  const seenTargets = new Set<string>();
+  const results: ProtectedAppCandidate[] = [];
+
+  for (const dir of dirs) {
+    if (!dir || !fs.existsSync(dir)) continue;
+    let entries: fs.Dirent[] = [];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const ent of entries) {
+      if (!ent.isFile() || !ent.name.toLowerCase().endsWith('.lnk')) continue;
+      const fullLnk = path.join(dir, ent.name);
+      try {
+        const parsed = readShortcutFn(fullLnk);
+        if (!parsed?.target || !fs.existsSync(parsed.target)) continue;
+        if (path.extname(parsed.target).toLowerCase() !== '.exe') continue;
+        const resolved = resolveSquirrelTarget(parsed.target, parsed.args);
+        const lowerExe = resolved.exeName.toLowerCase();
+        if (
+          SELF_BINARIES.has(lowerExe) ||
+          /unins|uninstall|setup|install/i.test(lowerExe) ||
+          lowerExe === 'chrome_proxy.exe'
+        ) {
+          continue;
+        }
+        const key = resolved.exePath.toLowerCase();
+        if (seenTargets.has(key)) continue;
+        seenTargets.add(key);
+
+        const label = ent.name.replace(/\.lnk$/i, '').replace(/\s*-\s*快捷方式$/i, '').trim();
+        const isBrowser = /^(chrome|msedge|brave|firefox|arc)\.exe$/i.test(lowerExe);
+        if (isBrowser) continue; // Browsers already have dedicated anti-ban sandbox presets
+
+        results.push({
+          name: label || resolved.exeName,
+          exePath: resolved.exePath,
+          exeName: resolved.exeName,
+          kind: 'electron-client',
+          desc: resolved.exeName
+        });
+      } catch {
+        // ignore unreadable shortcut
+      }
+    }
+  }
+
+  // Put AI / Dev tools first for convenience
+  results.sort((a, b) => {
+    const score = (n: string) => (/claude|antigravity|cursor|chatgpt|grok|titan|telegram/i.test(n) ? 0 : 1);
+    return score(a.name) - score(b.name) || a.name.localeCompare(b.name, 'zh-CN');
+  });
+
+  return results;
+}
+
 export function scanInstalledAppCandidates(): ProtectedAppCandidate[] {
   const candidates: ProtectedAppCandidate[] = [];
   const localAppData = process.env.LOCALAPPDATA || '';
@@ -271,28 +393,22 @@ export function scanInstalledAppCandidates(): ProtectedAppCandidate[] {
   const programFilesX86 = process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)';
   const sysRoot = process.env.SystemRoot || 'C:\\Windows';
 
-  // 1. Claude Desktop Client
-  const claudePaths = [
-    path.join(localAppData, 'AnthropicClaude', 'claude.exe'),
-    path.join(localAppData, 'AnthropicClaude', 'Claude.exe'),
-    path.join(localAppData, 'Programs', 'Claude', 'Claude.exe'),
-    path.join(localAppData, 'Programs', 'AnthropicClaude', 'Claude.exe')
-  ];
-  for (const p of claudePaths) {
-    if (p && fs.existsSync(p)) {
-      candidates.push({
-        name: 'Claude 桌面客户端',
-        exePath: p,
-        exeName: path.basename(p),
-        kind: 'electron-client',
-        desc: '检测到本机已安装 Claude 桌面端（强制注入代理 + 未开 VPN 拦截启动 + 断线急停）'
-      });
-      break;
-    }
-  }
-
-  // 2. ChatGPT Desktop / Cursor / VS Code
-  const extraClients: Array<{ name: string; paths: string[]; desc: string }> = [
+  // 1. Claude / Antigravity / Cursor / ChatGPT Desktop Clients
+  const desktopClients: Array<{ name: string; paths: string[]; desc: string }> = [
+    {
+      name: 'Claude 桌面客户端',
+      paths: [
+        path.join(localAppData, 'AnthropicClaude', 'claude.exe'),
+        path.join(localAppData, 'AnthropicClaude', 'Claude.exe'),
+        path.join(localAppData, 'Programs', 'Claude', 'Claude.exe')
+      ],
+      desc: '锁定 Claude 桌面端走 VEIL 安全节点（未开 VPN 禁开 + 断线急停）'
+    },
+    {
+      name: 'Antigravity (反重力 AI)',
+      paths: [path.join(localAppData, 'Programs', 'antigravity', 'Antigravity.exe')],
+      desc: '强制主程序与 language_server Go 子进程全程走 VEIL 独立通道，防快连抢流报错'
+    },
     {
       name: 'Cursor AI 编辑器',
       paths: [
@@ -307,7 +423,8 @@ export function scanInstalledAppCandidates(): ProtectedAppCandidate[] {
       desc: '锁定 ChatGPT 客户端走 VEIL 加密隧道'
     }
   ];
-  for (const item of extraClients) {
+
+  for (const item of desktopClients) {
     const found = item.paths.find((p) => p && fs.existsSync(p));
     if (found) {
       candidates.push({
@@ -320,7 +437,7 @@ export function scanInstalledAppCandidates(): ProtectedAppCandidate[] {
     }
   }
 
-  // 3. Isolated Anti-Ban AI Browser Sandbox (Edge / Chrome with dedicated profile, WebRTC UDP block & DNS shield)
+  // 2. Isolated Anti-Ban AI Browser Sandbox (Edge / Chrome with dedicated profile, WebRTC UDP block & DNS shield)
   const browserChecks = [
     {
       label: 'Claude 网页版 · Edge 独立防封沙盒',
@@ -346,12 +463,12 @@ export function scanInstalledAppCandidates(): ProtectedAppCandidate[] {
         exeName: path.basename(found),
         kind: 'isolated-browser',
         targetUrl: 'https://claude.ai',
-        desc: '完全隔离旧封号 Cookie 的全新独立浏览器沙盒（禁用 WebRTC 漏 IP + 强制远程 DNS + 不影响日常浏览器）'
+        desc: '完全隔离旧封号 Cookie 的全新独立浏览器沙盒（禁用 QUIC/WebRTC 漏 IP + 不影响日常浏览器）'
       });
     }
   }
 
-  // 4. Dedicated AI Encrypted PowerShell Terminal (for Claude Code CLI / Python / Node)
+  // 3. Dedicated AI Encrypted PowerShell Terminal (for Claude Code CLI / Python / Node)
   const psPath = path.join(sysRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
   if (fs.existsSync(psPath)) {
     candidates.push({
@@ -366,6 +483,9 @@ export function scanInstalledAppCandidates(): ProtectedAppCandidate[] {
   return candidates;
 }
 
+const ALERT_COOLDOWN_MS = 60_000;
+const RESPAWN_WINDOW_MS = 15_000;
+
 export class AppVaultManager {
   private userDataDir: string;
   private deps: AppVaultManagerDeps;
@@ -379,7 +499,14 @@ export class AppVaultManager {
 
   private spawnedByAppId = new Map<string, Set<number>>();
   private authorizedExeNames = new Map<string, number>(); // exeLower -> authorizedTimestamp
+  private knownAppIds = new Set<string>();
+  private preExistingExemptExes = new Set<string>(); // apps that were ALREADY running when user added them
+  private lastAlertAtByExe = new Map<string, number>();
+  private recentKillsByExe = new Map<string, number[]>();
+  private pausedGuardUntilByExe = new Map<string, number>();
+
   private runningAppIds = new Set<string>();
+  private unprotectedRunningAppIds = new Set<string>();
   private lastInterceptedMsg: string | undefined;
   private lastInterceptedAt: string | undefined;
   private guardTimer: NodeJS.Timeout | null = null;
@@ -406,6 +533,11 @@ export class AppVaultManager {
     this.onInterceptAlert = opts.onInterceptAlert;
     this.deps = opts.deps ?? {};
 
+    // Mark already-configured apps at startup as known (so startup ProcessGuard enforces immediately)
+    for (const existing of this.getApps()) {
+      this.knownAppIds.add(existing.id);
+    }
+
     if (!this.deps.disableGuardLoop) {
       this.startGuardLoop();
     }
@@ -416,6 +548,7 @@ export class AppVaultManager {
     const guardActive = apps.some((a) => a.guardWhenLocked || a.killOnDisconnect);
     return {
       runningAppIds: Array.from(this.runningAppIds),
+      unprotectedRunningAppIds: Array.from(this.unprotectedRunningAppIds),
       guardActive,
       lastInterceptedMsg: this.lastInterceptedMsg,
       lastInterceptedAt: this.lastInterceptedAt
@@ -433,28 +566,55 @@ export class AppVaultManager {
     return nodes.find((n) => n.id === snap.activeNodeId) ?? null;
   }
 
+  private recordAlertThrottled(exeKey: string, msg: string): void {
+    const now = Date.now();
+    const last = this.lastAlertAtByExe.get(exeKey) ?? 0;
+    if (now - last < ALERT_COOLDOWN_MS) {
+      return;
+    }
+    this.lastAlertAtByExe.set(exeKey, now);
+    this.lastInterceptedAt = new Date(now).toLocaleTimeString('zh-CN', {
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit'
+    });
+    this.lastInterceptedMsg = msg;
+    this.onInterceptAlert?.(msg);
+  }
+
   /**
-   * Builds proxy environment variables pointing strictly to VEIL's active local proxy ports.
+   * Builds clean proxy environment variables for spawned clients:
+   * - Strips parent Electron Crashpad/Node variables so child Electron apps (Antigravity, Claude, Cursor) never crash on launch!
+   * - Uses HTTP CONNECT proxy URL (`http://127.0.0.1:<mixedPort>`) for HTTP_PROXY, HTTPS_PROXY, and ALL_PROXY
+   *   so Go gRPC (`language_server_windows_x64.exe`), Python `httpx` (without `socksio`), and Node.js all tunnel cleanly.
    */
-  buildInjectedEnv(ports: RuntimePorts): NodeJS.ProcessEnv {
+  buildInjectedEnv(ports: RuntimePorts, kind?: ProtectedAppItem['kind']): NodeJS.ProcessEnv {
+    const cleanBase: NodeJS.ProcessEnv = { ...process.env };
+    for (const key of ELECTRON_INTERNAL_ENV_KEYS) {
+      delete cleanBase[key];
+    }
+
     const httpProxy = `http://127.0.0.1:${ports.mixedPort}`;
-    const socksProxy = `socks5://127.0.0.1:${ports.socksPort}`;
-    const noProxy = 'localhost,127.0.0.1,::1';
+    const allProxy = kind === 'ai-terminal' ? `socks5://127.0.0.1:${ports.socksPort}` : httpProxy;
+    const noProxy = 'localhost,127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16';
+
     return {
-      ...process.env,
+      ...cleanBase,
       HTTP_PROXY: httpProxy,
       HTTPS_PROXY: httpProxy,
-      ALL_PROXY: socksProxy,
+      ALL_PROXY: allProxy,
       NO_PROXY: noProxy,
       http_proxy: httpProxy,
       https_proxy: httpProxy,
-      all_proxy: socksProxy,
+      all_proxy: allProxy,
       no_proxy: noProxy
     };
   }
 
   /**
-   * Builds command-line arguments with Chromium proxy, remote DNS & WebRTC UDP leak protection.
+   * Builds command-line arguments compatible with both Chromium browsers and VS Code/Electron desktop clients:
+   * - Never blocks `localhost` (which desktop apps like Antigravity/Cursor need for their internal language server!)
+   * - Disables UDP QUIC on isolated browsers so traffic cannot leak into QuickQ's local UDP TUN virtual NIC.
    */
   buildLaunchArgs(app: ProtectedAppItem, ports: RuntimePorts, snap: TelemetrySnapshot, activeNode: VpnNode | null): string[] {
     const extra = splitArgsString(app.args);
@@ -464,8 +624,9 @@ export class AppVaultManager {
       return [
         `--user-data-dir=${profileDir}`,
         `--proxy-server=http://127.0.0.1:${ports.mixedPort}`,
-        '--proxy-bypass-list=<-loopback>',
-        '--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1',
+        '--proxy-bypass-list=localhost;127.0.0.1;<-loopback>',
+        '--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1 , EXCLUDE localhost',
+        '--disable-quic',
         '--force-webrtc-ip-handling-policy=disable_non_proxied_udp',
         '--disable-features=WebRtcHideLocalIpsWithMdns',
         '--no-first-run',
@@ -492,9 +653,7 @@ export class AppVaultManager {
     if (app.kind === 'electron-client') {
       return [
         `--proxy-server=http://127.0.0.1:${ports.mixedPort}`,
-        '--proxy-bypass-list=<-loopback>',
-        '--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1',
-        '--force-webrtc-ip-handling-policy=disable_non_proxied_udp',
+        '--proxy-bypass-list=localhost;127.0.0.1;<-loopback>',
         ...extra
       ];
     }
@@ -510,6 +669,8 @@ export class AppVaultManager {
     if (!app) {
       return { ok: false, message: '未找到该受保护应用配置' };
     }
+
+    this.knownAppIds.add(app.id);
 
     const existsFn = this.deps.fileExists ?? ((p: string) => fs.existsSync(p));
     if (!existsFn(app.exePath)) {
@@ -530,7 +691,7 @@ export class AppVaultManager {
     if (app.blockRestrictedRegions && isRestrictedAiNode(activeNode)) {
       return {
         ok: false,
-        message: `当前连接的是受限地区节点（${activeNode?.country ?? '香港/受限区'}），为防止 Claude/AI 封号已阻止启动！请先切换至美国、日本或新加坡等节点。`
+        message: `当前连接的是受限地区节点（${activeNode?.country ?? '香港/受限区'}），为防封号已阻止启动！请切换至美/日/新等支持地区节点。`
       };
     }
 
@@ -538,10 +699,24 @@ export class AppVaultManager {
     const exeLower = app.exeName.toLowerCase();
     const isShared = isSharedSystemExecutable(app.exeName, app.kind);
 
-    // Ensure no lingering unproxied background instance of a standalone Electron app holds single-instance lock
+    this.preExistingExemptExes.delete(exeLower);
+    this.unprotectedRunningAppIds.delete(app.id);
+    this.pausedGuardUntilByExe.delete(exeLower);
+    this.recentKillsByExe.delete(exeLower);
+
+    // Cleanly close any old unproxied instance + companion child processes (e.g. language_server)
+    // and wait briefly for single-instance lock release before spawning fresh with proxy env
     if (!isShared && !this.authorizedExeNames.has(exeLower)) {
       const killImg = this.deps.killByImageName ?? defaultKillByImageName;
+      const killDir = this.deps.killUnderInstallDir ?? defaultKillUnderInstallDir;
       await killImg(app.exeName);
+      if (this.deps.killUnderInstallDir || !this.deps.spawnApp) {
+        await killDir(path.dirname(app.exePath));
+      }
+      const settleMs = this.deps.relaunchSettleMs ?? (this.deps.spawnApp ? 0 : 450);
+      if (settleMs > 0) {
+        await new Promise((r) => setTimeout(r, settleMs));
+      }
     }
 
     if (!isShared) {
@@ -549,7 +724,7 @@ export class AppVaultManager {
     }
 
     const args = this.buildLaunchArgs(app, ports, snap, activeNode);
-    const env = this.buildInjectedEnv(ports);
+    const env = this.buildInjectedEnv(ports, app.kind);
     const cwd = path.dirname(app.exePath) || process.cwd();
     const spawnFn = this.deps.spawnApp ?? defaultSpawnApp;
 
@@ -603,6 +778,7 @@ export class AppVaultManager {
 
     const killPid = this.deps.killByPidTree ?? defaultKillByPidTree;
     const killImg = this.deps.killByImageName ?? defaultKillByImageName;
+    const killDir = this.deps.killUnderInstallDir ?? defaultKillUnderInstallDir;
 
     const pids = this.spawnedByAppId.get(app.id);
     if (pids) {
@@ -613,11 +789,17 @@ export class AppVaultManager {
     }
 
     if (!isSharedSystemExecutable(app.exeName, app.kind)) {
-      this.authorizedExeNames.delete(app.exeName.toLowerCase());
+      const exeLower = app.exeName.toLowerCase();
+      this.authorizedExeNames.delete(exeLower);
+      this.preExistingExemptExes.delete(exeLower);
       await killImg(app.exeName);
+      if (this.deps.killUnderInstallDir || !this.deps.spawnApp) {
+        await killDir(path.dirname(app.exePath));
+      }
     }
 
     this.runningAppIds.delete(app.id);
+    this.unprotectedRunningAppIds.delete(app.id);
     this.emitRuntime();
   }
 
@@ -636,6 +818,9 @@ export class AppVaultManager {
     for (const app of apps) {
       if (!app.killOnDisconnect && reason !== 'restricted-region') continue;
       if (reason === 'restricted-region' && !app.blockRestrictedRegions) continue;
+      const exeLower = app.exeName.toLowerCase();
+      // Do not kill an app that the user hasn't handed over to VEIL yet
+      if (this.preExistingExemptExes.has(exeLower)) continue;
 
       let killedThisApp = false;
       const pids = this.spawnedByAppId.get(app.id);
@@ -661,13 +846,11 @@ export class AppVaultManager {
     }
 
     if (terminatedCount > 0) {
-      const nowStr = new Date().toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
-      this.lastInterceptedAt = nowStr;
-      this.lastInterceptedMsg =
+      const msg =
         reason === 'restricted-region'
-          ? `检测到切换至受限地区节点，已紧急关闭 ${terminatedCount} 个受保护 AI 客户端以防封号`
-          : `VPN 隧道已断开，断线急停已自动关闭 ${terminatedCount} 个受保护客户端防止真实 IP 泄露`;
-      this.onInterceptAlert?.(this.lastInterceptedMsg);
+          ? `检测到切换至受限地区节点，已紧急关闭 ${terminatedCount} 个受保护客户端以防封号`
+          : `VPN 隧道已断开，断线急停已自动关闭 ${terminatedCount} 个受保护客户端防止 IP 泄露`;
+      this.recordAlertThrottled('__tunnel_lost__', msg);
     }
 
     this.emitRuntime();
@@ -676,9 +859,8 @@ export class AppVaultManager {
 
   /**
    * Single pass of ProcessGuard:
-   * - Updates live running status of protected apps
-   * - Intercepts & kills guarded standalone apps (`Claude.exe`, etc.) launched outside VEIL
-   *   or while VEIL is disconnected / connected to a restricted region (e.g. HK).
+   * - Never ambushes apps that were ALREADY open at the moment the user dragged them into the Vault
+   * - Enforces 60s alert cooldown + auto-respawn circuit breaker so notification storms can never happen
    */
   async checkProcessesOnce(): Promise<void> {
     if (this.checking) return;
@@ -686,8 +868,9 @@ export class AppVaultManager {
     try {
       const apps = this.getApps();
       if (apps.length === 0) {
-        if (this.runningAppIds.size > 0) {
+        if (this.runningAppIds.size > 0 || this.unprotectedRunningAppIds.size > 0) {
           this.runningAppIds.clear();
+          this.unprotectedRunningAppIds.clear();
           this.emitRuntime();
         }
         return;
@@ -705,8 +888,16 @@ export class AppVaultManager {
 
       for (const app of apps) {
         const isShared = isSharedSystemExecutable(app.exeName, app.kind);
+        const isNewlyAdded = !this.knownAppIds.has(app.id);
+        if (isNewlyAdded) {
+          this.knownAppIds.add(app.id);
+          if (!isShared && runningExes.has(app.exeName.toLowerCase())) {
+            // App was ALREADY running when user added it! Exempt until it closes or user clicks Takeover Relaunch
+            this.preExistingExemptExes.add(app.exeName.toLowerCase());
+          }
+        }
+
         if (isShared) {
-          // Shared browsers/terminals are tracked strictly by spawned PIDs
           const pids = this.spawnedByAppId.get(app.id);
           const hasLivePid = Boolean(pids && pids.size > 0);
           if (hasLivePid !== this.runningAppIds.has(app.id)) {
@@ -718,45 +909,80 @@ export class AppVaultManager {
         }
 
         const exeLower = app.exeName.toLowerCase();
+        if (SELF_BINARIES.has(exeLower)) continue;
+
         const isProcessPresent = runningExes.has(exeLower);
         const authTime = this.authorizedExeNames.get(exeLower);
 
-        // Clear authorization once the standalone client has completely exited (after 4s spawn grace window)
-        if (!isProcessPresent && authTime && Date.now() - authTime > 4000) {
-          this.authorizedExeNames.delete(exeLower);
-        }
-
         if (!isProcessPresent) {
+          if (this.preExistingExemptExes.delete(exeLower)) {
+            changed = true;
+          }
+          if (this.unprotectedRunningAppIds.delete(app.id)) {
+            changed = true;
+          }
+          if (authTime && Date.now() - authTime > 5000) {
+            this.authorizedExeNames.delete(exeLower);
+          }
           if (this.runningAppIds.delete(app.id)) {
             changed = true;
           }
           continue;
         }
 
-        // Process IS running on Windows! Check if it must be intercepted & blocked:
+        // If this process was already running before the user dragged it in, mark it as unprotected-running without killing
+        if (this.preExistingExemptExes.has(exeLower)) {
+          if (!this.unprotectedRunningAppIds.has(app.id)) {
+            this.unprotectedRunningAppIds.add(app.id);
+            changed = true;
+          }
+          continue;
+        }
+
+        const pausedUntil = this.pausedGuardUntilByExe.get(exeLower) ?? 0;
+        if (Date.now() < pausedUntil) {
+          if (!this.unprotectedRunningAppIds.has(app.id)) {
+            this.unprotectedRunningAppIds.add(app.id);
+            changed = true;
+          }
+          continue;
+        }
+
         const restrictedNow = app.blockRestrictedRegions && isRestrictedAiNode(activeNode);
         const unauthorizedInIsolated = takeoverMode === 'isolated' && !authTime;
         const unauthorizedOutsideVault = !authTime;
 
         if (app.guardWhenLocked && (!tunnelSafe || restrictedNow || unauthorizedInIsolated || unauthorizedOutsideVault)) {
+          const now = Date.now();
+          const prevKills = (this.recentKillsByExe.get(exeLower) ?? []).filter((t) => now - t < RESPAWN_WINDOW_MS);
+          prevKills.push(now);
+          this.recentKillsByExe.set(exeLower, prevKills);
+
+          // Circuit breaker: if a background service respawns the process >2 times in 15s, pause guard 60s instead of looping
+          if (prevKills.length >= 3) {
+            this.pausedGuardUntilByExe.set(exeLower, now + ALERT_COOLDOWN_MS);
+            this.unprotectedRunningAppIds.add(app.id);
+            changed = true;
+            this.recordAlertThrottled(
+              exeLower,
+              `检测到「${app.name}」含后台自重启服务，已暂停拦截 60 秒；请点击卡片上「🔄 重启并切入加密通道」直接接管`
+            );
+            continue;
+          }
+
           await killImg(app.exeName);
           this.authorizedExeNames.delete(exeLower);
           this.runningAppIds.delete(app.id);
           changed = true;
 
-          const nowStr = new Date().toLocaleTimeString('zh-CN', {
-            hour: '2-digit',
-            minute: '2-digit',
-            second: '2-digit'
-          });
-          this.lastInterceptedAt = nowStr;
-          this.lastInterceptedMsg = !tunnelSafe
-            ? `已拦截「${app.name}」裸连启动：未开启 VEIL 加密隧道时禁止运行，请从 VEIL 应用保险箱启动`
+          const msg = !tunnelSafe
+            ? `已在后台静默阻止「${app.name}」未加密裸开：请从 VEIL 应用保险箱内点击启动`
             : restrictedNow
-            ? `已拦截「${app.name}」在受限节点（${activeNode?.country ?? 'HK'}）下运行，请切换至美/日/新节点`
-            : `已拦截外部直接打开「${app.name}」：请从 VEIL「应用保险箱」内点击启动以注入防泄露代理通道`;
-          this.onInterceptAlert?.(this.lastInterceptedMsg);
+            ? `已阻止「${app.name}」在受限节点（${activeNode?.country ?? 'HK'}）下运行，请切换至美/日/新节点`
+            : `已阻止外部直接打开「${app.name}」：请从 VEIL「应用保险箱」内点击启动以走独立加密通道`;
+          this.recordAlertThrottled(exeLower, msg);
         } else {
+          this.unprotectedRunningAppIds.delete(app.id);
           if (!this.runningAppIds.has(app.id)) {
             this.runningAppIds.add(app.id);
             changed = true;
@@ -775,7 +1001,7 @@ export class AppVaultManager {
   private startGuardLoop(): void {
     this.guardTimer = setInterval(() => {
       void this.checkProcessesOnce();
-    }, 2000);
+    }, 2200);
   }
 
   async shutdown(): Promise<void> {

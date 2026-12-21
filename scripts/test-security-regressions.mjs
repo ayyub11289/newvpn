@@ -1127,20 +1127,31 @@ test('6b. AppVaultManager blocks launch when VPN off or on HK node, intercepts d
   assert.equal(resHk.ok, false);
   assert.match(resHk.message, /受限地区/);
 
-  // 3. Connected to US clean node: authorized launch succeeds with proxy + WebRTC/DNS anti-leak flags!
+  // 3. Connected to US clean node: authorized launch succeeds with clean Crashpad-stripped env & localhost-safe flags!
+  process.env.CHROME_CRASHPAD_PIPE_NAME = '\\\\.\\pipe\\crashpad_fake_parent';
   curSnap = { ...curSnap, status: 'connected', activeNodeId: usNode.id, activeIp: '198.51.100.10' };
   const resUs = await vaultMgr.launchAuthorizedApp('app-claude');
+  delete process.env.CHROME_CRASHPAD_PIPE_NAME;
+
   assert.equal(resUs.ok, true);
   assert.equal(spawnedCalls.length, 1);
   assert.ok(spawnedCalls[0].args.includes('--proxy-server=http://127.0.0.1:17890'));
-  assert.ok(spawnedCalls[0].args.includes('--force-webrtc-ip-handling-policy=disable_non_proxied_udp'));
+  assert.ok(spawnedCalls[0].args.includes('--proxy-bypass-list=localhost;127.0.0.1;<-loopback>'));
+  assert.equal(
+    spawnedCalls[0].args.some((a) => a.startsWith('--host-resolver-rules=')),
+    false,
+    'Desktop Electron/VSCode clients must not block internal localhost language servers'
+  );
+  assert.equal(spawnedCalls[0].env.CHROME_CRASHPAD_PIPE_NAME, undefined, 'Parent Electron Crashpad pipe MUST be stripped');
   assert.equal(spawnedCalls[0].env.HTTPS_PROXY, 'http://127.0.0.1:17890');
-  assert.equal(spawnedCalls[0].env.ALL_PROXY, 'socks5://127.0.0.1:17891');
+  assert.equal(spawnedCalls[0].env.ALL_PROXY, 'http://127.0.0.1:17890');
 
-  // Launch isolated Edge browser sandbox -> uses dedicated --user-data-dir & opens https://claude.ai
+  // Launch isolated Edge browser sandbox -> uses dedicated --user-data-dir, --disable-quic & opens https://claude.ai
   const resBrowser = await vaultMgr.launchAuthorizedApp('app-edge-sandbox');
   assert.equal(resBrowser.ok, true);
   assert.ok(spawnedCalls[1].args.some((a) => a.startsWith('--user-data-dir=')));
+  assert.ok(spawnedCalls[1].args.includes('--disable-quic'));
+  assert.ok(spawnedCalls[1].args.includes('--force-webrtc-ip-handling-policy=disable_non_proxied_udp'));
   assert.ok(spawnedCalls[1].args.includes('https://claude.ai'));
 
   // ProcessGuard check while authorized & connected on US node -> does NOT kill Claude.exe
@@ -1194,5 +1205,95 @@ test('6c. resolveDroppedAppFile resolves .exe directly and resolves Squirrel Upd
   const rejected = await resolveDroppedAppFile(txtFile);
   assert.equal(rejected.ok, false);
 
+  // Self VEIL VPN binary rejected cleanly
+  const selfExe = path.join(tmpDir, 'VEIL VPN.exe');
+  fs.writeFileSync(selfExe, 'self');
+  const selfRes = await resolveDroppedAppFile(selfExe);
+  assert.equal(selfRes.ok, false);
+
   fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
+test('6d. Imported nodes default to ping=0 (unmeasured), pre-existing running apps are never ambushed, and alert cooldown stops popup storms', async () => {
+  const { parseSubscriptionContent } = require('../dist-electron/core/subscriptionParser.js');
+  const { AppVaultManager } = require('../dist-electron/core/appVaultManager.js');
+
+  const nodes = parseSubscriptionContent(
+    'vless://11111111-2222-3333-4444-555555555555@192.50.131.233:8443?security=reality&pbk=ABC&sid=1234&sni=www.apple.com#JP-Real'
+  );
+  assert.equal(nodes.length, 1);
+  assert.equal(nodes[0].ping, 0, 'Newly imported nodes must start with ping=0 (unmeasured), never fake numbers');
+
+  const dataDir = makeTempDir('veil-storm-');
+  const apps = [];
+  let runningExes = new Set(['antigravity.exe']);
+  const killedImages = [];
+  const alerts = [];
+
+  const vaultMgr = new AppVaultManager({
+    userDataDir: dataDir,
+    getApps: () => apps,
+    getNodes: () => nodes,
+    getTakeoverMode: () => 'isolated',
+    getTelemetry: () => ({
+      status: 'disconnected',
+      handshakeStep: 0,
+      engineMode: 'live',
+      downMBps: 0,
+      upMBps: 0,
+      totalGB: 0,
+      uptimeSeconds: 0,
+      blockedCount: 0,
+      netShieldRuleCount: 25,
+      activeIp: '本地直连',
+      activePing: 0,
+      activeJitter: 0,
+      activeNodeId: '',
+      mixedPort: 17890,
+      socksPort: 17891,
+      speedTesting: false,
+      wifiSsid: null,
+      wifiOpen: false,
+      killSwitchTripped: false
+    }),
+    getPorts: () => ({ mixedPort: 17890, socksPort: 17891, clashApiPort: 19190 }),
+    onRuntimeChanged: () => {},
+    onInterceptAlert: (m) => alerts.push(m),
+    deps: {
+      disableGuardLoop: true,
+      listRunningExeNames: async () => runningExes,
+      killByImageName: async (img) => killedImages.push(img)
+    }
+  });
+
+  // 1. User drags in Antigravity WHILE Antigravity.exe is already open -> must NOT kill it!
+  apps.push({
+    id: 'app-agy',
+    name: 'Antigravity',
+    exePath: 'C:\\Fake\\Antigravity.exe',
+    exeName: 'Antigravity.exe',
+    kind: 'electron-client',
+    pinnedNodeId: null,
+    blockRestrictedRegions: true,
+    guardWhenLocked: true,
+    killOnDisconnect: true
+  });
+
+  await vaultMgr.checkProcessesOnce();
+  await vaultMgr.checkProcessesOnce();
+  assert.equal(killedImages.length, 0, 'Pre-existing running app must NOT be ambushed on drag-in');
+  assert.deepEqual(vaultMgr.getRuntimeState().unprotectedRunningAppIds, ['app-agy']);
+
+  // 2. User closes Antigravity, then later tries to open it repeatedly with a respawning watchdog while VPN is off
+  runningExes = new Set();
+  await vaultMgr.checkProcessesOnce(); // clears pre-existing exemption
+
+  for (let i = 0; i < 5; i++) {
+    runningExes = new Set(['antigravity.exe']);
+    await vaultMgr.checkProcessesOnce();
+  }
+  assert.equal(alerts.length, 1, '60s alert cooldown must guarantee at most 1 notification, never a popup storm');
+  assert.equal(killedImages.length, 2, 'Respawn circuit breaker pauses killing after 2 rapid respawns');
+
+  fs.rmSync(dataDir, { recursive: true, force: true });
 });

@@ -76,6 +76,9 @@ export const App: React.FC = () => {
   const [downSpeed, setDownSpeed] = useState(0);
   const [upSpeed, setUpSpeed] = useState(0);
   const [activeIp, setActiveIp] = useState('本地直连');
+  const [livePing, setLivePing] = useState(0);
+  const [liveJitter, setLiveJitter] = useState(0);
+  const [pingTesting, setPingTesting] = useState(false);
   const [mixedPort, setMixedPort] = useState(7890);
   const [socksPort, setSocksPort] = useState(7891);
   const [speedTesting, setSpeedTesting] = useState(false);
@@ -90,6 +93,7 @@ export const App: React.FC = () => {
   const [protectedApps, setProtectedApps] = useState<ProtectedAppItem[]>([]);
   const [vaultRuntime, setVaultRuntime] = useState<AppVaultRuntimeState>({
     runningAppIds: [],
+    unprotectedRunningAppIds: [],
     guardActive: false
   });
   const [launchingAppId, setLaunchingAppId] = useState<string | null>(null);
@@ -105,7 +109,7 @@ export const App: React.FC = () => {
 
   const [updateState, setUpdateState] = useState<UpdateState>({
     status: 'idle',
-    currentVersion: '1.4.1',
+    currentVersion: '1.5.0',
     latestVersion: null,
     releaseUrl: 'https://github.com/ayyub11289/newvpn/releases',
     progress: 0,
@@ -144,11 +148,15 @@ export const App: React.FC = () => {
 
   const getEffectivePing = useCallback(
     (node: VpnNode) => {
+      if (status === 'connected' && activeNode && node.id === activeNode.id && livePing > 0) {
+        return livePing;
+      }
       if (node.ping < 0) return -1;
-      if (!multiHop || !entryNode || node.id === entryNode.id || entryNode.ping < 0) return node.ping;
+      if (node.ping === 0) return 0;
+      if (!multiHop || !entryNode || node.id === entryNode.id || entryNode.ping <= 0) return node.ping;
       return Math.round(entryNode.ping * 0.85 + node.ping * 0.65);
     },
-    [multiHop, entryNode]
+    [status, activeNode, livePing, multiHop, entryNode]
   );
 
   useEffect(() => {
@@ -376,6 +384,8 @@ export const App: React.FC = () => {
       setBlockedCount(snap.blockedCount);
       setNetShieldRuleCount(snap.netShieldRuleCount);
       setActiveIp(snap.activeIp);
+      setLivePing(snap.activePing || 0);
+      setLiveJitter(snap.activeJitter || 0);
       setMixedPort(snap.mixedPort || 7890);
       setSocksPort(snap.socksPort || 7891);
       setSpeedTesting(Boolean(snap.speedTesting));
@@ -383,6 +393,17 @@ export const App: React.FC = () => {
       setWifiOpen(Boolean(snap.wifiOpen));
       setDownHistory((prev) => [...prev.slice(1), snap.downMBps]);
       setUpHistory((prev) => [...prev.slice(1), snap.upMBps]);
+
+      // Keep active node's stored latency synced with real measured tunnel RTT
+      if (snap.status === 'connected' && snap.activeNodeId && snap.activePing > 0) {
+        setNodes((prev) => {
+          const idx = prev.findIndex((n) => n.id === snap.activeNodeId);
+          if (idx < 0 || prev[idx].ping === snap.activePing) return prev;
+          const next = [...prev];
+          next[idx] = { ...next[idx], ping: snap.activePing };
+          return next;
+        });
+      }
 
       if (!snap.wifiOpen || !snap.wifiSsid) {
         autoConnectedWifiRef.current = null;
@@ -466,27 +487,28 @@ export const App: React.FC = () => {
       setImportOpen(true);
       return;
     }
+    if (pingTesting) return;
+    setPingTesting(true);
     soundEngine.playTick(980);
-    showToast('正在并行测速并优选最低延迟节点...');
-    const measured = await Promise.all(
-      nodes.map(async (n) => {
-        if (n.source === 'demo') return n;
-        const ms = await window.veilAPI!.pingNode(n.host, n.port);
-        return { ...n, ping: ms };
-      })
-    );
-    setNodes(measured);
-    const best = pickBestLatencyNode(measured, measured[0] ?? null);
-    if (!best || best.ping < 0) {
-      await persistVaultNodes(measured, subscriptions);
-      showToast('所有节点 TCP 握手均超时，请检查本地网络或订阅');
-      return;
+    showToast('正在通过 sing-box 真协议并发实测各节点真实往返延迟...');
+    try {
+      const rttMap = await window.veilAPI.pingNodesReal(nodes);
+      const measured = nodes.map((n) => (n.id in rttMap ? { ...n, ping: rttMap[n.id] } : n));
+      setNodes(measured);
+      const best = pickBestLatencyNode(measured, null);
+      if (!best || best.ping <= 0) {
+        await persistVaultNodes(measured, subscriptions);
+        showToast('所有节点真协议穿透测试均未连通，请检查订阅或端口');
+        return;
+      }
+      await persistVaultNodes(measured, subscriptions, best.id);
+      setTab('overview');
+      showToast(`已优选最低真实延迟节点：${best.country} · ${best.city} (${best.ping} ms)`);
+      await connectWithNode(best);
+    } finally {
+      setPingTesting(false);
     }
-    await persistVaultNodes(measured, subscriptions, best.id);
-    setTab('overview');
-    showToast(`已优选最低延迟节点：${best.country} · ${best.city} (${best.ping} ms)`);
-    await connectWithNode(best);
-  }, [nodes, subscriptions, pickBestLatencyNode, persistVaultNodes, connectWithNode, showToast]);
+  }, [nodes, pingTesting, subscriptions, pickBestLatencyNode, persistVaultNodes, connectWithNode, showToast]);
 
   const handleToggleConnect = useCallback(async () => {
     if (status === 'connected' || status === 'connecting') {
@@ -542,20 +564,21 @@ export const App: React.FC = () => {
   }, [mixedPort, socksPort, showToast]);
 
   const handlePingAll = useCallback(async () => {
-    if (!window.veilAPI) return;
+    if (!window.veilAPI || pingTesting || nodes.length === 0) return;
+    setPingTesting(true);
     soundEngine.playTick(980);
-    showToast('正在并行实测节点 TCP 握手延迟...');
-    const updated = await Promise.all(
-      nodes.map(async (n) => {
-        if (n.source === 'demo') return n;
-        const ms = await window.veilAPI!.pingNode(n.host, n.port);
-        return { ...n, ping: ms };
-      })
-    );
-    setNodes(updated);
-    await persistVaultNodes(updated, subscriptions);
-    showToast('节点实测延迟已刷新并保存 ✓');
-  }, [nodes, subscriptions, persistVaultNodes, showToast]);
+    showToast('正在通过 sing-box 真协议穿透实测所有节点真实往返延迟...');
+    try {
+      const rttMap = await window.veilAPI.pingNodesReal(nodes);
+      const updated = nodes.map((n) => (n.id in rttMap ? { ...n, ping: rttMap[n.id] } : n));
+      setNodes(updated);
+      await persistVaultNodes(updated, subscriptions);
+      const okCount = updated.filter((n) => n.ping > 0).length;
+      showToast(`真协议延迟实测完成：${okCount}/${updated.length} 个节点可用 ✓`);
+    } finally {
+      setPingTesting(false);
+    }
+  }, [nodes, pingTesting, subscriptions, persistVaultNodes, showToast]);
 
   const handleImportedUrl = useCallback(
     async (url: string, name: string, imported: VpnNode[], msg: string) => {
@@ -706,22 +729,28 @@ export const App: React.FC = () => {
     [security, autopilot, splitApps, status, activeNode, connectWithNode, showToast]
   );
 
-  const handleDroppedAppFiles = useCallback(
-    async (files: File[]) => {
-      if (!window.veilAPI || files.length === 0) return;
+  const handleDroppedAppPaths = useCallback(
+    async (droppedPaths: string[]) => {
+      if (!window.veilAPI || droppedPaths.length === 0) return;
       const restrictRe = /香港|hong\s*kong|\bhk\b|澳门|macau|macao|中国大陆|俄罗斯|russia/i;
       const safeNodeId =
-        nodes.find((n) => !['HK', 'MO', 'CN', 'RU', 'BY', 'IR', 'KP'].includes(n.code.toUpperCase()) && !restrictRe.test(`${n.country} ${n.city}`))?.id ??
-        null;
+        nodes.find(
+          (n) =>
+            !['HK', 'MO', 'CN', 'RU', 'BY', 'IR', 'KP'].includes(n.code.toUpperCase()) &&
+            !restrictRe.test(`${n.country} ${n.city}`)
+        )?.id ?? null;
 
       const added: ProtectedAppItem[] = [];
       let lastErrMsg = '';
 
-      for (const file of files) {
-        const droppedPath = window.veilAPI.getDroppedFilePath(file);
-        const resolved = await window.veilAPI.resolveDroppedApp(droppedPath);
+      for (const rawPath of droppedPaths) {
+        const resolved = await window.veilAPI.resolveDroppedApp(rawPath);
         if (!resolved.ok || !resolved.exePath || !resolved.exeName) {
           lastErrMsg = resolved.message || '无法识别拖入的文件';
+          continue;
+        }
+        if (protectedApps.some((a) => a.exePath.toLowerCase() === resolved.exePath!.toLowerCase())) {
+          lastErrMsg = `「${resolved.name || resolved.exeName}」已在应用保险箱中`;
           continue;
         }
         const isBrowser = /^(chrome|msedge|brave|firefox|arc)\.exe$/i.test(resolved.exeName);
@@ -749,37 +778,25 @@ export const App: React.FC = () => {
         setTab('vault');
         showToast(
           added.length === 1
-            ? `已通过拖拽将「${added[0].name}」(${added[0].exeName}) 锁入 VEIL 保险箱 ✓`
-            : `已通过拖拽将 ${added.length} 个客户端锁入 VEIL 保险箱 ✓`
+            ? `已将「${added[0].name}」(${added[0].exeName}) 锁入 VEIL 保险箱 ✓`
+            : `已将 ${added.length} 个客户端锁入 VEIL 保险箱 ✓`
         );
       } else if (lastErrMsg) {
-        soundEngine.playTick(720);
+        setTab('vault');
+        soundEngine.playTick(760);
         showToast(lastErrMsg);
       }
     },
     [nodes, protectedApps, showToast]
   );
 
-  // Global window drag-and-drop: dropping a desktop shortcut (.lnk) or .exe anywhere on VEIL locks it into App Vault
+  // Subscribe to native preload-world drop capture (100% immune to contextBridge File handle loss!)
   useEffect(() => {
-    const onWindowDragOver = (e: DragEvent) => {
-      if (e.dataTransfer?.types?.includes('Files')) {
-        e.preventDefault();
-      }
-    };
-    const onWindowDrop = (e: DragEvent) => {
-      if (e.dataTransfer?.files && e.dataTransfer.files.length > 0) {
-        e.preventDefault();
-        void handleDroppedAppFiles(Array.from(e.dataTransfer.files));
-      }
-    };
-    window.addEventListener('dragover', onWindowDragOver);
-    window.addEventListener('drop', onWindowDrop);
-    return () => {
-      window.removeEventListener('dragover', onWindowDragOver);
-      window.removeEventListener('drop', onWindowDrop);
-    };
-  }, [handleDroppedAppFiles]);
+    if (!window.veilAPI) return;
+    return window.veilAPI.onNativeFileDrop((paths) => {
+      void handleDroppedAppPaths(paths);
+    });
+  }, [handleDroppedAppPaths]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -1116,6 +1133,7 @@ export const App: React.FC = () => {
                   upSpeed={upSpeed}
                   totalGB={totalGB}
                   effectivePing={activeNode ? getEffectivePing(activeNode) : 0}
+                  activeJitter={liveJitter}
                   status={status}
                   speedTesting={speedTesting}
                   lightMode={lightMode}
@@ -1142,6 +1160,7 @@ export const App: React.FC = () => {
               status={status}
               subscriptionCount={subscriptions.length}
               refreshingAllSubs={refreshingAllSubs}
+              pingTesting={pingTesting}
               onSelectNode={handleSelectNode}
               onSelectFastest={() => void handleSelectBestNodeAndConnect()}
               onToggleFav={(id) => {
@@ -1180,7 +1199,6 @@ export const App: React.FC = () => {
               activeIp={activeIp}
               runtime={vaultRuntime}
               launchingAppId={launchingAppId}
-              isAdmin={capabilities.isAdmin}
               onChangeTakeover={(m) => {
                 soundEngine.playTick(920);
                 setTakeoverMode(m);
@@ -1207,7 +1225,6 @@ export const App: React.FC = () => {
                 void window.veilAPI?.updateVault({ protectedApps: next });
                 showToast(`已将「${newApp.name}」锁入 VEIL 应用保险箱`);
               }}
-              onDroppedFiles={handleDroppedAppFiles}
               onUpdateApp={(id, patch) => {
                 soundEngine.playTick(900);
                 const next = protectedApps.map((a) => (a.id === id ? { ...a, ...patch } : a));

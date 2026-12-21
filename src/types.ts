@@ -32,6 +32,7 @@ export interface ProtectedAppCandidate {
 
 export interface AppVaultRuntimeState {
   runningAppIds: string[];
+  unprotectedRunningAppIds: string[];
   guardActive: boolean;
   lastInterceptedMsg?: string;
   lastInterceptedAt?: string;
@@ -154,6 +155,7 @@ export interface TelemetrySnapshot {
   netShieldRuleCount: number;
   activeIp: string;
   activePing: number;
+  activeJitter: number;
   activeNodeId: string;
   mixedPort: number;
   socksPort: number;
@@ -201,6 +203,7 @@ export interface VeilBridgeAPI {
   importFromText: (text: string, label?: string) => Promise<ImportResult>;
   runLeakAudit: (takeoverMode: TakeoverMode, netShield: boolean, killSwitch: boolean) => Promise<LeakAuditItem[]>;
   pingNode: (host: string, port: number) => Promise<number>;
+  pingNodesReal: (nodes: VpnNode[]) => Promise<Record<string, number>>;
   openBinFolder: () => Promise<void>;
   relaunchElevated: () => Promise<boolean>;
   copyText: (text: string) => Promise<void>;
@@ -212,9 +215,11 @@ export interface VeilBridgeAPI {
   installUpdate: () => Promise<void>;
   windowControl: (action: 'minimize' | 'maximize' | 'hide-to-tray' | 'show-main') => Promise<void>;
   scanProtectedAppCandidates: () => Promise<ProtectedAppCandidate[]>;
+  scanDesktopShortcuts: () => Promise<ProtectedAppCandidate[]>;
   pickProtectedAppExe: () => Promise<{ exePath: string; exeName: string; name: string } | null>;
   getDroppedFilePath: (file: File) => string;
   resolveDroppedApp: (droppedPath: string) => Promise<ResolvedDroppedApp>;
+  onNativeFileDrop: (cb: (paths: string[]) => void) => () => void;
   getAppVaultRuntime: () => Promise<AppVaultRuntimeState>;
   launchProtectedApp: (appId: string) => Promise<LaunchAppResult>;
   stopProtectedApp: (appId: string) => Promise<void>;

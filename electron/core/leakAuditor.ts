@@ -1,9 +1,11 @@
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
+import fs from 'node:fs';
 import http from 'node:http';
 import net from 'node:net';
+import path from 'node:path';
 import tls from 'node:tls';
 import { promisify } from 'node:util';
-import { LeakAuditItem, TakeoverMode } from '../types';
+import { LeakAuditItem, TakeoverMode, VpnNode } from '../types';
 import { CLASH_API_PORT, MIXED_PROXY_PORT } from './configBuilder';
 
 const execFileAsync = promisify(execFile);
@@ -147,8 +149,10 @@ export function probeExitIpViaProxy(
         done({ ok: false, reason: `本地代理 CONNECT 返回 HTTP ${res.statusCode ?? 'unknown'}` });
         return;
       }
-      tlsSock = tls.connect({ socket, servername: '1.1.1.1', rejectUnauthorized: true }, () => {
-        tlsSock?.write('GET /cdn-cgi/trace HTTP/1.1\r\nHost: 1.1.1.1\r\nConnection: close\r\n\r\n');
+      let rttStartedAt = startedAt;
+      tlsSock = tls.connect({ socket, servername: 'one.one.one.one', rejectUnauthorized: true }, () => {
+        rttStartedAt = performance.now();
+        tlsSock?.write('GET /cdn-cgi/trace HTTP/1.1\r\nHost: one.one.one.one\r\nConnection: close\r\n\r\n');
       });
       let rawResp = '';
       tlsSock.on('data', (chunk) => {
@@ -160,7 +164,7 @@ export function probeExitIpViaProxy(
           done({
             ok: true,
             exitIp: parsed.exitIp,
-            latencyMs: Math.max(1, Math.round(performance.now() - startedAt))
+            latencyMs: Math.max(1, Math.round(performance.now() - rttStartedAt))
           });
         } else {
           done({ ok: false, reason: parsed.reason });
@@ -245,7 +249,9 @@ export function probeHttps204ViaProxy(
         done({ ok: false, reason: `本地代理 CONNECT ${targetHost}:443 返回 HTTP ${res.statusCode ?? 'unknown'}` });
         return;
       }
+      let rttStartedAt = startedAt;
       tlsSock = tls.connect({ socket, servername: targetHost, rejectUnauthorized: true }, () => {
+        rttStartedAt = performance.now();
         tlsSock?.write(`GET ${targetPath} HTTP/1.1\r\nHost: ${targetHost}\r\nConnection: close\r\n\r\n`);
       });
       let rawResp = '';
@@ -255,7 +261,7 @@ export function probeHttps204ViaProxy(
       tlsSock.on('end', () => {
         const verified = isValidHttps204Response(rawResp);
         if (verified.ok) {
-          done({ ok: true, latencyMs: Math.max(1, Math.round(performance.now() - startedAt)) });
+          done({ ok: true, latencyMs: Math.max(1, Math.round(performance.now() - rttStartedAt)) });
         } else {
           done({ ok: false, reason: verified.reason });
         }
@@ -453,6 +459,166 @@ export function runProxyThroughputStream(
     req.on('error', (err) => finish(false, err.message));
     req.end();
   });
+}
+
+function allocateEphemeralPort(): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const srv = net.createServer();
+    srv.once('error', reject);
+    srv.listen(0, '127.0.0.1', () => {
+      const addr = srv.address();
+      const port = typeof addr === 'object' && addr ? addr.port : 0;
+      srv.close(() => resolve(port));
+    });
+  });
+}
+
+function normalizeProbeWireGuardEndpoint(spec: Record<string, unknown>, tag: string): Record<string, unknown> {
+  if (Array.isArray(spec.peers)) {
+    return { ...spec, type: 'wireguard', tag };
+  }
+  const localAddr = Array.isArray(spec.local_address)
+    ? spec.local_address
+    : [String(spec.local_address || '10.66.66.2/32')];
+  const peer: Record<string, unknown> = {
+    address: String(spec.server || ''),
+    port: Number(spec.server_port || 51820),
+    public_key: String(spec.peer_public_key || ''),
+    allowed_ips: ['0.0.0.0/0', '::/0']
+  };
+  if (spec.pre_shared_key) peer.pre_shared_key = String(spec.pre_shared_key);
+  return {
+    type: 'wireguard',
+    tag,
+    address: localAddr,
+    private_key: String(spec.private_key || ''),
+    mtu: Number(spec.mtu || 1420),
+    peers: [peer]
+  };
+}
+
+/**
+ * Genuine Protocol URL-Test Latency Measurer (Clash / Mihomo unified-delay style):
+ * Spawns a temporary in-memory `sing-box` multi-outbound harness over stdin and measures
+ * real 1-RTT HTTPS 204 round-trip latency THROUGH each node's actual protocol (VLESS Reality,
+ * Hysteria2 UDP QUIC, WireGuard, Trojan, VMess, SS). Cannot be faked by local QuickQ/Clash TUN adapters!
+ */
+export async function measureNodesRealLatency(
+  nodes: VpnNode[],
+  singBoxExePath: string,
+  timeoutMs = 5200
+): Promise<Record<string, number>> {
+  const results: Record<string, number> = {};
+  const testable = nodes.filter((n) => n.source !== 'demo' && n.outbound);
+  if (testable.length === 0) return results;
+
+  if (!fs.existsSync(singBoxExePath)) {
+    await Promise.all(
+      testable.map(async (n) => {
+        results[n.id] = await measureTcpPing(n.host, n.port || 443, 2500);
+      })
+    );
+    return results;
+  }
+
+  const BATCH_SIZE = 16;
+  const binDir = path.dirname(singBoxExePath);
+
+  for (let offset = 0; offset < testable.length; offset += BATCH_SIZE) {
+    const batch = testable.slice(offset, offset + BATCH_SIZE);
+    const ports: number[] = [];
+    for (let i = 0; i < batch.length; i++) {
+      ports.push(await allocateEphemeralPort());
+    }
+
+    const inbounds: Array<Record<string, unknown>> = [];
+    const outbounds: Array<Record<string, unknown>> = [{ type: 'direct', tag: 'direct' }];
+    const endpoints: Array<Record<string, unknown>> = [];
+    const routeRules: Array<Record<string, unknown>> = [];
+
+    batch.forEach((node, idx) => {
+      const inTag = `probe-in-${idx}`;
+      const outTag = `probe-out-${idx}`;
+      inbounds.push({
+        type: 'mixed',
+        tag: inTag,
+        listen: '127.0.0.1',
+        listen_port: ports[idx]
+      });
+      const raw = { ...node.outbound! };
+      if (raw.type === 'wireguard') {
+        endpoints.push(normalizeProbeWireGuardEndpoint(raw, outTag));
+      } else {
+        outbounds.push({ ...raw, tag: outTag });
+      }
+      routeRules.push({ inbound: [inTag], outbound: outTag });
+    });
+
+    const probeCfg: Record<string, unknown> = {
+      log: { level: 'error' },
+      dns: {
+        servers: [{ type: 'https', tag: 'dns-direct', server: '223.5.5.5', server_port: 443, path: '/dns-query' }],
+        final: 'dns-direct'
+      },
+      inbounds,
+      outbounds,
+      route: {
+        rules: routeRules,
+        final: 'direct',
+        default_domain_resolver: 'dns-direct'
+      },
+      ...(endpoints.length > 0 ? { endpoints } : {})
+    };
+
+    const child = spawn(singBoxExePath, ['run', '--disable-color', '-c', 'stdin'], {
+      cwd: binDir,
+      windowsHide: true,
+      stdio: ['pipe', 'ignore', 'ignore']
+    });
+    child.stdin?.on('error', () => {});
+    child.stdin?.end(JSON.stringify(probeCfg), 'utf8');
+
+    try {
+      // Wait up to 2.2s for the first ephemeral probe inbound to start listening
+      let ready = false;
+      for (let w = 0; w < 15; w++) {
+        if (child.exitCode !== null || child.killed) break;
+        const p = await measureTcpPing('127.0.0.1', ports[0], 250);
+        if (p >= 0) {
+          ready = true;
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 140));
+      }
+
+      if (!ready) {
+        for (const n of batch) results[n.id] = -1;
+        continue;
+      }
+
+      await Promise.all(
+        batch.map(async (node, idx) => {
+          const g = await probeHttps204ViaProxy(ports[idx], 'www.gstatic.com', '/generate_204', timeoutMs);
+          if (g.ok && typeof g.latencyMs === 'number') {
+            results[node.id] = g.latencyMs;
+            return;
+          }
+          const cf = await probeExitIpViaProxy(ports[idx], Math.min(timeoutMs, 4200));
+          results[node.id] = cf.ok && typeof cf.latencyMs === 'number' ? cf.latencyMs : -1;
+        })
+      );
+    } finally {
+      try {
+        if (child.exitCode === null && !child.killed) {
+          child.kill('SIGTERM');
+        }
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  return results;
 }
 
 async function inspectWindowsDnsServers(): Promise<string[]> {

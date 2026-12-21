@@ -1,3 +1,4 @@
+import { fileURLToPath } from 'node:url';
 import { contextBridge, ipcRenderer, webUtils } from 'electron';
 import {
   AppVaultRuntimeState,
@@ -11,8 +12,76 @@ import {
   TakeoverMode,
   TelemetrySnapshot,
   UpdateState,
-  VaultState
+  VaultState,
+  VpnNode
 } from './types';
+
+const dropSubscribers = new Set<(paths: string[]) => void>();
+
+// Native preload-world drag & drop interceptor: extracts real filesystem paths synchronously
+// via Electron `webUtils.getPathForFile` without losing File handles across contextBridge!
+window.addEventListener(
+  'dragenter',
+  (e: DragEvent) => {
+    if (e.dataTransfer) {
+      e.preventDefault();
+      e.dataTransfer.dropEffect = 'copy';
+    }
+  },
+  true
+);
+
+window.addEventListener(
+  'dragover',
+  (e: DragEvent) => {
+    if (e.dataTransfer) {
+      e.preventDefault();
+      e.dataTransfer.dropEffect = 'copy';
+    }
+  },
+  true
+);
+
+window.addEventListener(
+  'drop',
+  (e: DragEvent) => {
+    if (!e.dataTransfer || dropSubscribers.size === 0) return;
+    const paths: string[] = [];
+    const files = Array.from(e.dataTransfer.files || []);
+    for (const f of files) {
+      try {
+        const p = webUtils.getPathForFile(f);
+        if (p) paths.push(p);
+      } catch {
+        const legacyP = (f as unknown as { path?: string }).path;
+        if (legacyP) paths.push(legacyP);
+      }
+    }
+
+    if (paths.length === 0) {
+      const uriList = e.dataTransfer.getData('text/uri-list') || '';
+      for (const line of uriList.split(/\r?\n/)) {
+        const trimmed = line.trim();
+        if (trimmed.startsWith('file://')) {
+          try {
+            paths.push(fileURLToPath(trimmed));
+          } catch {
+            // ignore malformed URI
+          }
+        }
+      }
+    }
+
+    if (paths.length > 0) {
+      e.preventDefault();
+      e.stopPropagation();
+      for (const cb of dropSubscribers) {
+        cb(paths);
+      }
+    }
+  },
+  true
+);
 
 const veilAPI = {
   getCapabilities: (): Promise<CoreCapabilities> => ipcRenderer.invoke('core:capabilities'),
@@ -29,6 +98,8 @@ const veilAPI = {
     ipcRenderer.invoke('diag:leak-audit', takeoverMode, netShield, killSwitch),
   pingNode: (host: string, port: number): Promise<number> =>
     ipcRenderer.invoke('diag:ping-node', host, port),
+  pingNodesReal: (nodes: VpnNode[]): Promise<Record<string, number>> =>
+    ipcRenderer.invoke('diag:ping-nodes-real', nodes),
   openBinFolder: (): Promise<void> => ipcRenderer.invoke('core:open-bin-dir'),
   relaunchElevated: (): Promise<boolean> => ipcRenderer.invoke('app:relaunch-admin'),
   copyText: (text: string): Promise<void> => ipcRenderer.invoke('app:copy-text', text),
@@ -42,6 +113,8 @@ const veilAPI = {
     ipcRenderer.invoke('window:control', action),
   scanProtectedAppCandidates: (): Promise<ProtectedAppCandidate[]> =>
     ipcRenderer.invoke('appvault:scan-candidates'),
+  scanDesktopShortcuts: (): Promise<ProtectedAppCandidate[]> =>
+    ipcRenderer.invoke('appvault:scan-desktop'),
   pickProtectedAppExe: (): Promise<{ exePath: string; exeName: string; name: string } | null> =>
     ipcRenderer.invoke('appvault:pick-exe'),
   getDroppedFilePath: (file: File): string => {
@@ -53,6 +126,12 @@ const veilAPI = {
   },
   resolveDroppedApp: (droppedPath: string): Promise<ResolvedDroppedApp> =>
     ipcRenderer.invoke('appvault:resolve-dropped', droppedPath),
+  onNativeFileDrop: (cb: (paths: string[]) => void): (() => void) => {
+    dropSubscribers.add(cb);
+    return () => {
+      dropSubscribers.delete(cb);
+    };
+  },
   getAppVaultRuntime: (): Promise<AppVaultRuntimeState> =>
     ipcRenderer.invoke('appvault:get-runtime'),
   launchProtectedApp: (appId: string): Promise<LaunchAppResult> =>

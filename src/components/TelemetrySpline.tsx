@@ -8,6 +8,7 @@ interface TelemetrySplineProps {
   upSpeed: number;
   totalGB: number;
   effectivePing: number;
+  activeJitter?: number;
   status: TunnelStatus;
   speedTesting?: boolean;
   lightMode: boolean;
@@ -21,6 +22,7 @@ export const TelemetrySpline: React.FC<TelemetrySplineProps> = ({
   upSpeed,
   totalGB,
   effectivePing,
+  activeJitter = 0,
   status,
   speedTesting = false,
   lightMode,
@@ -156,10 +158,12 @@ export const TelemetrySpline: React.FC<TelemetrySplineProps> = ({
           <div className="hidden sm:block">
             <div className="text-[11.5px] font-medium tracking-wide text-[var(--muted-foreground)]">隧道延迟 / 抖动</div>
             <div className="font-mono tabular-nums text-[20px] leading-tight font-semibold tracking-tight mt-1">
-              {status === 'connected' ? (
+              {status === 'connected' && effectivePing > 0 ? (
                 <>
                   {effectivePing}
-                  <span className="text-xs font-medium text-[var(--muted-foreground)] ml-1">ms · ±1.2 ms</span>
+                  <span className="text-xs font-medium text-[var(--muted-foreground)] ml-1">
+                    ms · ±{activeJitter} ms
+                  </span>
                 </>
               ) : (
                 <>

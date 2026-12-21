@@ -544,9 +544,11 @@ export const SpatialGlobe: React.FC<SpatialGlobeProps> = ({
         if (camRef.current.hoveredId !== found.node.id) soundEngine.playTick(1200);
         camRef.current.hoveredId = found.node.id;
         wrap.style.cursor = 'pointer';
+        const pVal = propsRef.current.getEffectivePing(found.node);
+        const pLabel = pVal < 0 ? '超时' : pVal === 0 ? '未测速' : `${pVal} ms`;
         setTooltip({
           name: `${found.node.country} · ${found.node.city}`,
-          meta: `${propsRef.current.getEffectivePing(found.node)} ms · 负载 ${found.node.load}%`,
+          meta: `${pLabel} · ${found.node.protocolType.toUpperCase()}`,
           x: Math.min(camRef.current.w - 170, Math.max(10, found.pt.x + 12)),
           y: Math.max(10, found.pt.y - 46)
         });
@@ -658,7 +660,12 @@ export const SpatialGlobe: React.FC<SpatialGlobeProps> = ({
                 >
                   <span className="font-mono text-[11.5px] font-semibold">{n.code}</span>
                   <span>{n.city}</span>
-                  <span className="font-mono tabular-nums text-[11.5px] opacity-75">{getEffectivePing(n)}ms</span>
+                  <span className="font-mono tabular-nums text-[11.5px] opacity-75">
+                    {(() => {
+                      const p = getEffectivePing(n);
+                      return p < 0 ? '超时' : p === 0 ? '--' : `${p}ms`;
+                    })()}
+                  </span>
                 </button>
               );
             })}

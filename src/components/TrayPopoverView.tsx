@@ -39,6 +39,7 @@ export const TrayPopoverView: React.FC = () => {
     netShieldRuleCount: 0,
     activeIp: '检测中...',
     activePing: 0,
+    activeJitter: 0,
     activeNodeId: '',
     mixedPort: 7890,
     socksPort: 7891,
@@ -264,7 +265,9 @@ export const TrayPopoverView: React.FC = () => {
                   }`}
                 >
                   <span className="truncate">{n.code} {n.city.split(' ')[0]}</span>
-                  <span className="font-mono opacity-75">{n.ping < 0 ? '超时' : `${n.ping}ms`}</span>
+                  <span className="font-mono opacity-75">
+                    {n.ping < 0 ? '超时' : n.ping === 0 ? '--' : `${n.ping}ms`}
+                  </span>
                 </button>
               ))}
             </div>
