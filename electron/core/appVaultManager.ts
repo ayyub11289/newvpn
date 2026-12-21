@@ -533,11 +533,9 @@ export class AppVaultManager {
     this.onInterceptAlert = opts.onInterceptAlert;
     this.deps = opts.deps ?? {};
 
-    // Mark already-configured apps at startup as known (so startup ProcessGuard enforces immediately)
-    for (const existing of this.getApps()) {
-      this.knownAppIds.add(existing.id);
-    }
-
+    // Do NOT pre-seed knownAppIds before the initial process scan: any protected app that is
+    // ALREADY running before VEIL VPN opens should be exempted as pre-existing until the user
+    // closes it or clicks "Takeover & Relaunch" inside App Vault.
     if (!this.deps.disableGuardLoop) {
       this.startGuardLoop();
     }

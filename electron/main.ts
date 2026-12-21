@@ -535,10 +535,14 @@ function registerIpc(): void {
         return { ok: false, message: '请先导入至少一个非受限地区节点（如美国/日本/新加坡），再启动受保护客户端' };
       }
 
-      let chosenNode = pinnedNode;
+      let chosenNode = pinnedNode && pinnedNode.ping >= 0 ? pinnedNode : null;
       if (!chosenNode) {
         const currentPref = v.customNodes.find((n) => n.id === v.activeNodeId) ?? null;
-        if (currentPref && (!targetApp.blockRestrictedRegions || !isRestrictedAiNode(currentPref))) {
+        if (
+          currentPref &&
+          currentPref.ping >= 0 &&
+          (!targetApp.blockRestrictedRegions || !isRestrictedAiNode(currentPref))
+        ) {
           chosenNode = currentPref;
         } else {
           const safeCandidates = targetApp.blockRestrictedRegions
