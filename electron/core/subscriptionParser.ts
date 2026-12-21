@@ -958,6 +958,7 @@ function parseCustomNodeJson(raw: string, label?: string): VpnNode[] {
           server_port: port,
           uuid: obj.uuid,
           ...(flow ? { flow } : {}),
+          ...(obj.tfo ? { tcp_fast_open: true } : {}),
           tls: tlsObj
         };
         results.push({
@@ -982,45 +983,54 @@ function parseCustomNodeJson(raw: string, label?: string): VpnNode[] {
       });
     }
 
-    // Optional nested Hysteria2 block
+    // Optional nested Hysteria2 block (supports single `port` or `ports` array + Brutal `up_mbps`/`down_mbps`)
     if (obj.hysteria2 && typeof obj.hysteria2 === 'object') {
       const hy = obj.hysteria2 as Record<string, unknown>;
-      const port = Number(hy.port);
-      if (port && typeof hy.password === 'string') {
-        const name = `${baseRemark} · Hysteria2-${port}`;
-        const outbound: Record<string, unknown> = {
-          type: 'hysteria2',
-          tag: 'proxy',
-          server: host,
-          server_port: port,
-          password: hy.password,
-          tls: {
-            enabled: true,
-            server_name: String(hy.sni || 'www.bing.com'),
-            insecure: Boolean(hy.insecure)
+      const hyPorts = Array.isArray(hy.ports)
+        ? hy.ports.map((p) => Number(p)).filter(Boolean)
+        : Number(hy.port)
+        ? [Number(hy.port)]
+        : [];
+      if (hyPorts.length > 0 && typeof hy.password === 'string') {
+        hyPorts.forEach((port) => {
+          const name = `${baseRemark} · Hysteria2-${port}`;
+          const outbound: Record<string, unknown> = {
+            type: 'hysteria2',
+            tag: 'proxy',
+            server: host,
+            server_port: port,
+            password: hy.password,
+            ...(typeof hy.up_mbps === 'number' && hy.up_mbps > 0 ? { up_mbps: hy.up_mbps } : {}),
+            ...(typeof hy.down_mbps === 'number' && hy.down_mbps > 0 ? { down_mbps: hy.down_mbps } : {}),
+            tls: {
+              enabled: true,
+              server_name: String(hy.sni || 'www.bing.com'),
+              alpn: ['h3'],
+              insecure: Boolean(hy.insecure)
+            }
+          };
+          if (typeof hy.obfs === 'string' && typeof hy.obfs_password === 'string') {
+            outbound.obfs = { type: hy.obfs, password: hy.obfs_password };
           }
-        };
-        if (typeof hy.obfs === 'string' && typeof hy.obfs_password === 'string') {
-          outbound.obfs = { type: hy.obfs, password: hy.obfs_password };
-        }
-        results.push({
-          id: makeId('json-hy2', results.length, name),
-          code: geo.code,
-          country: geo.country,
-          city: name,
-          host,
-          port,
-          asn: hy.obfs ? `Hysteria2 (${String(hy.obfs)})` : 'Hysteria2 QUIC',
-          ip: host,
-          lon: geo.lon,
-          lat: geo.lat,
-          ping: 0,
-          load: 18,
-          tags: Array.from(new Set([...geo.tags, 'streaming'])),
-          fav: true,
-          source: 'subscription',
-          protocolType: 'hysteria2',
-          outbound
+          results.push({
+            id: makeId('json-hy2', results.length, name),
+            code: geo.code,
+            country: geo.country,
+            city: name,
+            host,
+            port,
+            asn: hy.obfs ? `Hysteria2 Brutal (${String(hy.obfs)})` : 'Hysteria2 QUIC',
+            ip: host,
+            lon: geo.lon,
+            lat: geo.lat,
+            ping: 0,
+            load: 18,
+            tags: Array.from(new Set([...geo.tags, 'streaming'])),
+            fav: true,
+            source: 'subscription',
+            protocolType: 'hysteria2',
+            outbound
+          });
         });
       }
     }

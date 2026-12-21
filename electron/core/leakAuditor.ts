@@ -565,6 +565,7 @@ export async function measureNodesRealLatency(
       route: {
         rules: routeRules,
         final: 'direct',
+        auto_detect_interface: true,
         default_domain_resolver: 'dns-direct'
       },
       ...(endpoints.length > 0 ? { endpoints } : {})

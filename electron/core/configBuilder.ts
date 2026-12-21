@@ -290,7 +290,7 @@ export function buildSingBoxConfig(
     route: {
       rules: routeRules,
       final: finalOutbound,
-      auto_detect_interface: req.takeoverMode === 'tun',
+      auto_detect_interface: true,
       default_domain_resolver: 'dns-direct'
     },
     experimental: {
