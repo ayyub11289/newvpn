@@ -1,6 +1,10 @@
 appId: com.veil.vpn.desktop
 productName: VEIL VPN
 copyright: Copyright © 2026 VEIL Network
+compression: maximum
+electronLanguages:
+  - zh-CN
+  - en-US
 directories:
   output: release
 files:
@@ -8,6 +12,9 @@ files:
   - dist-electron/**/*
   - resources/icon.ico
   - package.json
+  - "!node_modules/js-yaml/dist/**/*"
+  - "!node_modules/**/*.d.ts"
+  - "!node_modules/**/*.map"
 extraResources:
   - from: resources/bin
     to: bin

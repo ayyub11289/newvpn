@@ -1,7 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
   AppVaultRuntimeState,
-  ProtectedAppCandidate,
   ProtectedAppItem,
   TakeoverMode,
   TunnelStatus,
@@ -18,7 +17,6 @@ interface AppVaultViewProps {
   runtime: AppVaultRuntimeState;
   launchingAppId: string | null;
   onChangeTakeover: (mode: TakeoverMode) => void;
-  onAddApp: (app: Omit<ProtectedAppItem, 'id'>) => void;
   onUpdateApp: (id: string, patch: Partial<ProtectedAppItem>) => void;
   onRemoveApp: (id: string) => void;
   onLaunchApp: (id: string) => void;
@@ -42,24 +40,14 @@ export const AppVaultView: React.FC<AppVaultViewProps> = ({
   runtime,
   launchingAppId,
   onChangeTakeover,
-  onAddApp,
   onUpdateApp,
   onRemoveApp,
   onLaunchApp,
   onStopApp,
   onOpenImport
 }) => {
-  const [candidates, setCandidates] = useState<ProtectedAppCandidate[]>([]);
-  const [desktopShortcuts, setDesktopShortcuts] = useState<ProtectedAppCandidate[]>([]);
-  const [customUrl, setCustomUrl] = useState('https://claude.ai');
   const [isDraggingOver, setIsDraggingOver] = useState(false);
   const dragDepthRef = useRef(0);
-
-  useEffect(() => {
-    if (!window.veilAPI) return;
-    void window.veilAPI.scanProtectedAppCandidates().then((list) => setCandidates(list));
-    void window.veilAPI.scanDesktopShortcuts().then((list) => setDesktopShortcuts(list));
-  }, []);
 
   // Reset drag highlight whenever a drop finishes globally
   useEffect(() => {
@@ -74,24 +62,6 @@ export const AppVaultView: React.FC<AppVaultViewProps> = ({
       window.removeEventListener('dragend', resetDrag);
     };
   }, []);
-
-  const safeNodes = nodes.filter((n) => !isNodeRestricted(n));
-
-  const handleAddCandidate = (c: ProtectedAppCandidate) => {
-    const defaultSafeNode = safeNodes[0]?.id ?? null;
-    const isShared = c.kind === 'isolated-browser' || c.kind === 'ai-terminal';
-    onAddApp({
-      name: c.name,
-      exePath: c.exePath,
-      exeName: c.exeName,
-      kind: c.kind,
-      targetUrl: c.kind === 'isolated-browser' ? customUrl.trim() || c.targetUrl || 'https://claude.ai' : undefined,
-      pinnedNodeId: defaultSafeNode,
-      blockRestrictedRegions: true,
-      guardWhenLocked: !isShared,
-      killOnDisconnect: true
-    });
-  };
 
   return (
     <main
@@ -175,18 +145,17 @@ export const AppVaultView: React.FC<AppVaultViewProps> = ({
       )}
 
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-3 items-start">
-        {/* Left: Native Drag & Drop Zone + 1-Click Desktop Icon Chips + Browser Sandboxes */}
-        <section className="lg:col-span-5 glass-surface spotlight-card rounded-2xl p-4 flex flex-col gap-3">
+        {/* Left: Pure Drag & Drop Zone */}
+        <section className="lg:col-span-4 glass-surface spotlight-card rounded-2xl p-4 flex flex-col gap-3">
           <div className="relative z-10">
-            <h2 className="text-[14.5px] font-semibold tracking-tight">拖入桌面图标 · 或一键点选桌面应用</h2>
+            <h2 className="text-[14.5px] font-semibold tracking-tight">拖拽图标放入保险箱</h2>
             <p className="text-xs text-[var(--muted-foreground)] mt-0.5">
-              拖入快捷方式 (`.lnk`) 或直接点击下方识别到的桌面图标即可秒加，无需翻找文件夹
+              直接把桌面软件快捷方式 (`.lnk`) 或程序 (`.exe`) 拖进来即可锁定保护
             </p>
           </div>
 
-          {/* Anti-Flicker Native Drag-and-Drop Zone */}
           <div
-            className="relative z-10 rounded-2xl p-4 border-2 border-dashed transition-all flex flex-col items-center justify-center text-center gap-1.5 select-none"
+            className="relative z-10 rounded-2xl py-10 px-4 border-2 border-dashed transition-all flex flex-col items-center justify-center text-center gap-2 select-none"
             style={{
               borderColor: isDraggingOver ? 'var(--primary)' : 'var(--border)',
               background: isDraggingOver
@@ -194,86 +163,20 @@ export const AppVaultView: React.FC<AppVaultViewProps> = ({
                 : 'color-mix(in srgb, var(--card) 55%, transparent)'
             }}
           >
-            <div className="pointer-events-none w-10 h-10 rounded-2xl glass-surface flex items-center justify-center text-lg shadow-sm">
+            <div className="pointer-events-none w-11 h-11 rounded-2xl glass-surface flex items-center justify-center text-xl shadow-sm">
               {isDraggingOver ? '📥' : '🧲'}
             </div>
-            <div className="pointer-events-none text-[13px] font-semibold">
-              {isDraggingOver ? '松开鼠标，立即将该客户端锁入 VEIL 保险箱' : '把桌面客户端图标直接拖到这里'}
+            <div className="pointer-events-none text-[13.5px] font-semibold">
+              {isDraggingOver ? '松开鼠标，立即锁入 VEIL 保险箱' : '把桌面客户端图标直接拖到这里'}
             </div>
             <p className="pointer-events-none text-[11.5px] text-[var(--muted-foreground)] leading-relaxed max-w-xs">
-              原生路径捕获已启用：直接拖入桌面图标即可自动解析真实进程
+              拖入客户端（如 Antigravity / Claude）自动接管主进程与后台服务；拖入 Edge / Chrome 图标自动生成独立防封网页沙盒
             </p>
-          </div>
-
-          {/* Zero-Folder Desktop Shortcuts 1-Click Bar */}
-          {desktopShortcuts.length > 0 && (
-            <div className="relative z-10 flex flex-col gap-1.5">
-              <div className="text-xs font-semibold text-[var(--muted-foreground)]">
-                桌面快捷方式（点一下直接放入保险箱）：
-              </div>
-              <div className="flex flex-wrap gap-1.5 max-h-28 overflow-y-auto pr-0.5">
-                {desktopShortcuts.map((item) => {
-                  const exists = apps.some((a) => a.exePath.toLowerCase() === item.exePath.toLowerCase());
-                  return (
-                    <button
-                      key={item.exePath}
-                      type="button"
-                      disabled={exists}
-                      onClick={() => handleAddCandidate(item)}
-                      className={`px-2.5 py-1 rounded-lg text-xs font-medium transition flex items-center gap-1 ${
-                        exists
-                          ? 'glass-well opacity-45 cursor-default text-[var(--muted-foreground)]'
-                          : 'glass-surface hover:opacity-90 cursor-pointer text-[var(--foreground)]'
-                      }`}
-                      title={item.exePath}
-                    >
-                      <span>{exists ? '✓' : '+'}</span>
-                      <span className="truncate max-w-[140px]">{item.name}</span>
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-          )}
-
-          <div className="relative z-10 flex flex-col gap-1">
-            <label className="text-[11.5px] text-[var(--muted-foreground)]">
-              浏览器独立防封沙盒默认网址：
-            </label>
-            <input
-              type="url"
-              value={customUrl}
-              onChange={(e) => setCustomUrl(e.target.value)}
-              placeholder="https://claude.ai"
-              className="w-full px-3 py-1.5 rounded-xl text-xs font-mono glass-well text-[var(--foreground)] outline-none"
-            />
-          </div>
-
-          <div className="relative z-10 flex flex-col gap-2">
-            <div className="text-xs font-semibold text-[var(--muted-foreground)]">AI 客户端与纯净沙盒预设：</div>
-            {candidates.map((c) => {
-              const alreadyAdded = apps.some((a) => a.exePath.toLowerCase() === c.exePath.toLowerCase() && a.kind === c.kind);
-              return (
-                <div key={`${c.kind}-${c.exePath}`} className="p-2.5 rounded-xl glass-well flex items-start justify-between gap-2.5">
-                  <div className="min-w-0">
-                    <div className="text-xs font-semibold truncate">{c.name}</div>
-                    <p className="text-[11px] text-[var(--muted-foreground)] mt-0.5 leading-relaxed">{c.desc}</p>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => handleAddCandidate(c)}
-                    className="px-2.5 py-1 rounded-lg glass-surface text-xs font-semibold text-[var(--foreground)] hover:opacity-90 shrink-0 cursor-pointer"
-                  >
-                    {alreadyAdded ? '+ 再加' : '+ 添加'}
-                  </button>
-                </div>
-              );
-            })}
           </div>
         </section>
 
         {/* Right: Managed Protected Apps Vault */}
-        <section className="lg:col-span-7 glass-surface spotlight-card rounded-2xl p-4 flex flex-col gap-3.5">
+        <section className="lg:col-span-8 glass-surface spotlight-card rounded-2xl p-4 flex flex-col gap-3.5">
           <div className="relative z-10 flex flex-wrap items-center justify-between gap-2">
             <div>
               <h2 className="text-[14.5px] font-semibold tracking-tight">已锁定在 VPN 内的客户端 ({apps.length})</h2>
@@ -295,11 +198,11 @@ export const AppVaultView: React.FC<AppVaultViewProps> = ({
           </div>
 
           {apps.length === 0 ? (
-            <div className="relative z-10 py-14 flex flex-col items-center justify-center text-center gap-2.5 glass-well rounded-2xl p-6">
+            <div className="relative z-10 py-12 flex flex-col items-center justify-center text-center gap-2.5 glass-well rounded-2xl p-6">
               <div className="text-2xl">🔐</div>
-              <div className="text-sm font-semibold">拖入桌面图标，或点击左侧「+ Antigravity / + 沙盒」一键添加</div>
+              <div className="text-sm font-semibold">把桌面上的软件图标直接拖入左侧虚线框即可</div>
               <p className="text-xs text-[var(--muted-foreground)] max-w-md leading-relaxed">
-                放入保险箱后点击启动，会自动剥离旧进程残留并强制主程序与后台服务走你的日本独享节点，不再受快连香港线路干扰。
+                放入保险箱后点击启动，会自动剥离旧进程残留并强制主程序与后台服务走你的安全独享节点，不再受本机其他 VPN 干扰。
               </p>
             </div>
           ) : (
@@ -338,7 +241,7 @@ export const AppVaultView: React.FC<AppVaultViewProps> = ({
                           </span>
                         </div>
                         <div className="text-[11px] font-mono text-[var(--muted-foreground)] truncate mt-0.5">
-                          {app.exePath} {app.targetUrl ? `→ ${app.targetUrl}` : ''}
+                          {app.exePath}
                         </div>
                       </div>
 
@@ -351,6 +254,19 @@ export const AppVaultView: React.FC<AppVaultViewProps> = ({
                         移除 ✕
                       </button>
                     </div>
+
+                    {app.kind === 'isolated-browser' && (
+                      <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[var(--border)] text-xs">
+                        <span className="text-[var(--muted-foreground)]">沙盒启动网址：</span>
+                        <input
+                          type="url"
+                          value={app.targetUrl ?? 'https://claude.ai'}
+                          onChange={(e) => onUpdateApp(app.id, { targetUrl: e.target.value })}
+                          placeholder="https://claude.ai"
+                          className="bg-[var(--card)] text-[var(--foreground)] border border-[var(--border)] rounded-lg px-2.5 py-1 text-xs font-mono outline-none w-64 max-w-full"
+                        />
+                      </div>
+                    )}
 
                     {/* Pinned Safe Node Selector */}
                     <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[var(--border)] text-xs">

@@ -4,7 +4,6 @@ import {
   AutoPilotRule,
   CoreCapabilities,
   LeakAuditItem,
-  MapProjection,
   NavTab,
   ProtectedAppItem,
   ProtocolMode,
@@ -25,7 +24,7 @@ import {
 import { soundEngine } from './audio/soundEngine';
 import { TitleBar } from './components/TitleBar';
 import { PowerDial } from './components/PowerDial';
-import { SpatialGlobe } from './components/SpatialGlobe';
+import { RouteQuickPanel } from './components/RouteQuickPanel';
 import { TelemetrySpline } from './components/TelemetrySpline';
 import { CommandItem, CommandPalette } from './components/CommandPalette';
 import { SubscriptionModal } from './components/SubscriptionModal';
@@ -49,7 +48,6 @@ export const App: React.FC = () => {
   const [refreshingAllSubs, setRefreshingAllSubs] = useState(false);
 
   const [tab, setTab] = useState<NavTab>('overview');
-  const [projection, setProjection] = useState<MapProjection>('globe');
   const [status, setStatus] = useState<TunnelStatus>('disconnected');
   const [handshakeStep, setHandshakeStep] = useState(0);
   const [activeNodeId, setActiveNodeId] = useState<string | null>(null);
@@ -109,7 +107,7 @@ export const App: React.FC = () => {
 
   const [updateState, setUpdateState] = useState<UpdateState>({
     status: 'idle',
-    currentVersion: '1.5.0',
+    currentVersion: '1.5.1',
     latestVersion: null,
     releaseUrl: 'https://github.com/ayyub11289/newvpn/releases',
     progress: 0,
@@ -901,15 +899,6 @@ export const App: React.FC = () => {
         label: `复制 PowerShell 终端代理环境变量 (:${mixedPort})`,
         hint: 'Clipboard',
         run: handleCopyProxyEnv
-      },
-      {
-        id: 'toggle-proj',
-        label: projection === 'globe' ? '切换地图为 2D 全景平面视图' : '切换地图为 3D 交互地球仪视图',
-        hint: 'Spatial',
-        run: () => {
-          setProjection((p) => (p === 'globe' ? 'flat' : 'globe'));
-          setTab('overview');
-        }
       }
     ],
     [
@@ -920,7 +909,6 @@ export const App: React.FC = () => {
       updateState.currentVersion,
       multiHop,
       mixedPort,
-      projection,
       activeNode,
       handleToggleConnect,
       handleSelectBestNodeAndConnect,
@@ -1109,19 +1097,27 @@ export const App: React.FC = () => {
               />
 
               <section className="lg:col-span-8 flex flex-col gap-3">
-                <SpatialGlobe
+                <RouteQuickPanel
                   nodes={nodes}
                   activeNode={activeNode}
                   entryNode={entryNode}
                   multiHop={multiHop}
                   status={status}
-                  projection={projection}
-                  lightMode={lightMode}
-                  onChangeProjection={(p) => {
-                    soundEngine.playTick(940);
-                    setProjection(p);
-                  }}
+                  takeoverMode={takeoverMode}
+                  activeIp={activeIp}
+                  pingTesting={pingTesting}
+                  protectedAppCount={protectedApps.length}
+                  runningVaultCount={vaultRuntime.runningAppIds.length}
                   onSelectNode={handleSelectNode}
+                  onSelectFastest={() => void handleSelectBestNodeAndConnect()}
+                  onOpenNodes={() => {
+                    soundEngine.playTick(880);
+                    setTab('nodes');
+                  }}
+                  onOpenVault={() => {
+                    soundEngine.playTick(900);
+                    setTab('vault');
+                  }}
                   onOpenImport={() => setImportOpen(true)}
                   getEffectivePing={getEffectivePing}
                 />
@@ -1213,17 +1209,6 @@ export const App: React.FC = () => {
                     ? '已切换为 TUN 虚拟网卡模式'
                     : '已切换为 Windows 系统代理模式'
                 );
-              }}
-              onAddApp={(appSpec) => {
-                soundEngine.playConnected();
-                const newApp: ProtectedAppItem = {
-                  ...appSpec,
-                  id: `papp_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`
-                };
-                const next = [newApp, ...protectedApps];
-                setProtectedApps(next);
-                void window.veilAPI?.updateVault({ protectedApps: next });
-                showToast(`已将「${newApp.name}」锁入 VEIL 应用保险箱`);
               }}
               onUpdateApp={(id, patch) => {
                 soundEngine.playTick(900);

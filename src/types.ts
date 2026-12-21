@@ -3,7 +3,6 @@ export type ProtocolMode = 'wireguard' | 'stealth' | 'openvpn';
 export type RoutingMode = 'rule' | 'global' | 'direct';
 export type TakeoverMode = 'system-proxy' | 'tun' | 'isolated';
 export type NavTab = 'overview' | 'nodes' | 'vault' | 'security' | 'diagnostics';
-export type MapProjection = 'globe' | 'flat';
 
 export type ProtectedAppKind = 'electron-client' | 'isolated-browser' | 'ai-terminal' | 'custom-exe';
 
